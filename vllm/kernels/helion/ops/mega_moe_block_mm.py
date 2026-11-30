@@ -35,7 +35,7 @@ a contiguous `moe_sum`. The autotuner explores both layouts per shape and
 keeps the faster.
 `fuse_moe_sum` folds that combine into GEMM2's store instead: each
 weighted routed row atomically accumulates into its token's row of the
-[num_tokens, H] layer output (pre-zeroed by the kernel), replacing the
+[num_tokens, H] layer output (pre-zeroed by the caller's zero kernel), replacing the
 mm2_out staging cache and the separate `moe_sum` launch -- trading a
 deterministic reduction for one fewer kernel and no [routed, H] round trip.
 The gate_up projection never combines, so GEMM1 always passes False.
@@ -77,6 +77,8 @@ from itertools import product
 from typing import Any
 
 import torch
+import triton
+import triton.language as tl
 
 from vllm.kernels.helion.case_key import CaseKey
 from vllm.logger import init_logger
@@ -180,6 +182,41 @@ _MOE_SUM_CHILD = create_helion_decorated_kernel(
 _MASKED_ATOMIC_ADD = (
     "tl.atomic_add({p} + {r}[:, None] + {n}[None, :], {v}, mask={m}, sem='relaxed')"
 )
+
+
+@triton.jit
+def _zero_kernel(out, numel, BLOCK: tl.constexpr):
+    """Zero `out` as a programmatic dependent of the kernel before it.
+
+    The release comes first so the following GEMM may be launched (and prefetch
+    its weights) while this kernel is still ordered behind its own predecessor;
+    the wait comes before the stores because the zeroed buffer may still be read
+    by that predecessor -- the unfused GEMM2 staging aliases GEMM1's gate_up.
+    """
+    tl.extra.cuda.gdc_launch_dependents()
+    tl.extra.cuda.gdc_wait()
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(
+        out + offsets,
+        tl.zeros([BLOCK], dtype=out.dtype.element_ty),
+        mask=offsets < numel,
+    )
+
+
+_ZERO_BLOCK = 2048
+
+
+def _zero_output(out: torch.Tensor) -> None:
+    """Zero a GEMM output ahead of its launch, PDL-ordered.
+
+    A plain `out.zero_()` is a normal kernel launch, so the GEMM behind it
+    cannot start until it completes; `_zero_kernel` releases that GEMM at its
+    own entry instead.
+    """
+    numel = out.view(-1).numel()
+    _zero_kernel[(triton.cdiv(numel, _ZERO_BLOCK),)](
+        out.view(-1), numel, _ZERO_BLOCK, num_warps=4, launch_pdl=True
+    )
 
 # Tuning schedule (see CompositeStagePlan): the layer's layout -- routing and
 # the silu+quant epilogue -- is cheap to search against a fixed GEMM structure,
@@ -425,10 +462,6 @@ def moe_block_mm(
         assert packed or block_base is not None
 
     k_block_size = helion.next_power_of_2(helion.cdiv(K, split_k))
-    # split_k partials and the fused moe_sum store both accumulate, so both
-    # need a zeroed output.
-    if split_k > 1 or (apply_weights and fuse_moe_sum):
-        output.zero_()
 
     # Passing a scale output asks for the fused silu+block-quant epilogue; it is
     # taken only when a program owns a whole 128-wide quantization group and K
@@ -745,6 +778,12 @@ def moe_block_mm(
                         # always writes the routed slot's token-order row (both
                         # layouts), and no activation is gathered.
                         store_rows = offs_token
+
+                        hl.inline_triton(
+                            "tl.extra.cuda.gdc_wait()",
+                            args=(),
+                            output_like=None,
+                        )
 
                         # Off-rank block inside the actual count: zero its output rows
                         # (Triton's write_zeros_to_output) so a combine that reads every
@@ -1635,6 +1674,8 @@ def mega_moe_block_mm(
             (routed, intermediate),
             (routed, num_group_i),
         )
+        # No zeroing: the fused epilogue owns every row it writes, and it is
+        # taken only without split-K.
         run(
             moe_block_mm,
             hq,
@@ -1660,6 +1701,9 @@ def mega_moe_block_mm(
         )
     else:
         gate_up = _resize_cache(big, (num_tokens, top_k, N)).view(routed, N)
+        if split_k_1 > 1:
+            # Split-K partials accumulate, so the output starts zeroed.
+            _zero_output(gate_up)
         run(
             moe_block_mm,
             gate_up,
@@ -1720,6 +1764,10 @@ def mega_moe_block_mm(
         if fuse_moe_sum
         else _resize_cache(big, (num_tokens, top_k, H)).view(routed, H)
     )
+    if split_k_2 > 1 or fuse_moe_sum:
+        # Both accumulate -- split-K partials and the fused combine's atomics --
+        # so the output starts zeroed.
+        _zero_output(output if fuse_moe_sum else mm2_out)
     run(
         moe_block_mm,
         output if fuse_moe_sum else mm2_out,
