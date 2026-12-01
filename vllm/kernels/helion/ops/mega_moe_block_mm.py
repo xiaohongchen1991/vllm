@@ -1590,6 +1590,11 @@ def mega_moe_block_mm(
     block_offset = None
     num_valid = None
     device = hidden_states.device
+    # Routing scratch, allocated up front so it lives to the end of the call.
+    route_counts = torch.empty(w1.shape[0] + 1, dtype=torch.int32, device=device)
+    route_ranks = torch.empty(routed, dtype=torch.int32, device=device)
+    route_offs = torch.empty(w1.shape[0], dtype=torch.int32, device=device)
+    route_block_offs = torch.empty(w1.shape[0], dtype=torch.int32, device=device)
     # The unfused act-quant outputs are views of the routing cache (carved here,
     # before the child launches). Nothing in this body allocates after a child
     # launch: ``moe_route`` is multi-phase, so helion allocates its grid-barrier
@@ -1655,6 +1660,14 @@ def mega_moe_block_mm(
             block_offset,
             num_tokens_post_pad,
             num_valid,
+            # Routing's census scratch, owned here so it outlives the launch:
+            # with programmatic dependent launch the kernel can still be running
+            # when its launcher returns, and a per-launch temporary would be
+            # handed back to the allocator and reused mid-kernel.
+            route_counts,
+            route_ranks,
+            route_offs,
+            route_block_offs,
         )
 
     # GEMM1: gate_up projection, staged in workspace2 like the Triton baseline

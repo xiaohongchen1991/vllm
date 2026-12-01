@@ -582,6 +582,17 @@ def moe_route(
     num_tokens_post_padded: torch.Tensor
     | None = None,  # [1] int32 (out: padded routed-slot count)
     num_valid: torch.Tensor | None = None,  # [1] int32 (out: on-rank slot count)
+    # Census scratch. A caller that reuses one launch's buffers MUST keep them
+    # alive until the launch completes: this kernel may still be running when
+    # the launcher returns (programmatic dependent launch), so a per-launch
+    # temporary freed here can be handed to another allocation and overwritten
+    # mid-kernel -- which corrupts the census and, in the packed layout, sends
+    # the scatter far enough out of range to fault. None allocates per launch,
+    # which is only safe with PDL disabled.
+    counts_scratch: torch.Tensor | None = None,  # [E + 1] int32
+    ranks_scratch: torch.Tensor | None = None,  # [routed] int32
+    offs_scratch: torch.Tensor | None = None,  # [E] int32
+    block_offs_scratch: torch.Tensor | None = None,  # [E] int32
 ) -> None:
     routed = num_tokens * top_k
 
@@ -627,13 +638,27 @@ def moe_route(
     # op (rather than an inline-Triton masked atomic) is what lets the
     # dependency analysis see that pass 1 writes this buffer and order the
     # zero-fill below before it.
-    counts_buf = torch.empty(
-        num_local_experts + 1, dtype=torch.int32, device=topk_ids.device
+    counts_buf = (
+        counts_scratch
+        if counts_scratch is not None
+        else torch.empty(
+            num_local_experts + 1, dtype=torch.int32, device=topk_ids.device
+        )
     )
-    ranks_buf = torch.empty(routed, dtype=torch.int32, device=topk_ids.device)
-    offs_buf = torch.empty(num_local_experts, dtype=torch.int32, device=topk_ids.device)
-    block_offs_buf = torch.empty(
-        num_local_experts, dtype=torch.int32, device=topk_ids.device
+    ranks_buf = (
+        ranks_scratch
+        if ranks_scratch is not None
+        else torch.empty(routed, dtype=torch.int32, device=topk_ids.device)
+    )
+    offs_buf = (
+        offs_scratch
+        if offs_scratch is not None
+        else torch.empty(num_local_experts, dtype=torch.int32, device=topk_ids.device)
+    )
+    block_offs_buf = (
+        block_offs_scratch
+        if block_offs_scratch is not None
+        else torch.empty(num_local_experts, dtype=torch.int32, device=topk_ids.device)
     )
 
     # The caller sizes the layout buffers worst-case (mega's _align_sizes); the
