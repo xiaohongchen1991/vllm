@@ -218,6 +218,7 @@ def _zero_output(out: torch.Tensor) -> None:
         out.view(-1), numel, _ZERO_BLOCK, num_warps=4, launch_pdl=True
     )
 
+
 # Tuning schedule (see CompositeStagePlan): the layer's layout -- routing and
 # the silu+quant epilogue -- is cheap to search against a fixed GEMM structure,
 # and the GEMMs are then searched against the chosen layout. Both GEMM sites
@@ -530,39 +531,39 @@ def moe_block_mm(
                     e = blk
                 else:
                     e = expert_ids[blk]
-                for tile_m in hl.tile(rows_in_block, block_size=m_block_size):
-                    # The M tile may overshoot the rows it covers: the aligned
-                    # layout lets ``allow_overshoot`` pick m_block_size >
-                    # align_block_size, and a packed block's last tile is short.
-                    # Lanes past the block are the next block's rows, so they must
-                    # not be read, stored or atomically added here -- the implicit
-                    # tile-bound mask covers plain loads and stores, but not the
-                    # hand-masked atomic below.
-                    lane_mask = tile_m.index < rows_in_block
-                    if align_block_size:
-                        rows = blk * align_block_size + tile_m.index
-                        if sorted_token_ids is None:
-                            # Dense layout: block b is routed slot b, derived
-                            # arithmetically -- no sorted-ids load, no padding.
-                            offs_token = rows
-                            token_mask = lane_mask & (rows < routed)
+                if e >= 0:
+                    for tile_m in hl.tile(rows_in_block, block_size=m_block_size):
+                        # The M tile may overshoot the rows it covers: the aligned
+                        # layout lets ``allow_overshoot`` pick m_block_size >
+                        # align_block_size, and a packed block's last tile is short.
+                        # Lanes past the block are the next block's rows, so they must
+                        # not be read, stored or atomically added here -- the implicit
+                        # tile-bound mask covers plain loads and stores, but not the
+                        # hand-masked atomic below.
+                        lane_mask = tile_m.index < rows_in_block
+                        if align_block_size:
+                            rows = blk * align_block_size + tile_m.index
+                            if sorted_token_ids is None:
+                                # Dense layout: block b is routed slot b, derived
+                                # arithmetically -- no sorted-ids load, no padding.
+                                offs_token = rows
+                                token_mask = lane_mask & (rows < routed)
+                            else:
+                                row_mask = lane_mask & (rows < max_padded)
+                                offs_token = hl.load(
+                                    sorted_token_ids, [rows], extra_mask=row_mask
+                                )
+                                token_mask = row_mask & (offs_token < routed)
                         else:
-                            row_mask = lane_mask & (rows < max_padded)
+                            # Packed layout: the expert's rows are dense, so a row is
+                            # its offset plus the lane -- no sentinel, and every lane
+                            # below the count is an on-rank slot.
+                            rows = block_offset[blk] + tile_m.index
                             offs_token = hl.load(
-                                sorted_token_ids, [rows], extra_mask=row_mask
+                                sorted_token_ids, [rows], extra_mask=lane_mask
                             )
-                            token_mask = row_mask & (offs_token < routed)
-                    else:
-                        # Packed layout: the expert's rows are dense, so a row is
-                        # its offset plus the lane -- no sentinel, and every lane
-                        # below the count is an on-rank slot.
-                        rows = block_offset[blk] + tile_m.index
-                        offs_token = hl.load(
-                            sorted_token_ids, [rows], extra_mask=lane_mask
-                        )
-                        token_mask = lane_mask
+                            token_mask = lane_mask
 
-                    if e >= 0:
                         # Whether the intermediate is expert-major (`permuted`)
                         # resolves at trace time, so only the taken layout is traced.
                         if permuted:
@@ -773,32 +774,6 @@ def moe_block_mm(
                                 },
                                 output_like=None,
                             )
-                    elif apply_weights and split_k == 1 and not fuse_moe_sum:
-                        # Only the store row is needed here: the down projection
-                        # always writes the routed slot's token-order row (both
-                        # layouts), and no activation is gathered.
-                        store_rows = offs_token
-
-                        hl.inline_triton(
-                            "tl.extra.cuda.gdc_wait()",
-                            args=(),
-                            output_like=None,
-                        )
-
-                        # Off-rank block inside the actual count: zero its output rows
-                        # (Triton's write_zeros_to_output) so a combine that reads every
-                        # slot sees defined zeros. Both callers now route compactly
-                        # (off-rank slots get no block), so this only fires for a
-                        # layout that keeps them; blocks beyond the count are excluded
-                        # either way, their rows being padding markers. split_k > 1
-                        # pre-zeroes the whole output, and the fused combine skips
-                        # this too: an atomic zero-contribution would be a no-op.
-                        hl.store(
-                            output,
-                            [store_rows, tile_n],
-                            hl.zeros([tile_m, tile_n], out_dtype),
-                            extra_mask=token_mask[:, None],
-                        )
 
     # Exit release: the next kernel may be scheduled as this grid's warps
     # finish. PDL ops must be bare top-level statements, and this kernel serves
