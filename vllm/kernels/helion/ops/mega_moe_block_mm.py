@@ -310,6 +310,13 @@ def moe_block_mm(
     # the down projection reads them back. An input rather than a tunable so the
     # branch resolves at trace time.
     permuted: hl.constexpr = False,
+    # Load the first weight tile before waiting on the preceding stage, so the
+    # wait lands after the (producer-independent) weight load and before the
+    # activation. The caller sets it only when everything read before the wait
+    # is already published: the down projection always does, and the gate_up
+    # does when its predecessor is the composite's internal input quant, which
+    # publishes nothing this kernel reads.
+    prefetch_weight: hl.constexpr = False,
 ) -> None:
     M, K = aq.shape
     E, N = w.shape[0], w.shape[1]
@@ -494,18 +501,18 @@ def moe_block_mm(
     n_block_size = hl.register_block_size(min_n_block_size, adjusted_N)
 
     # Grid-dependency waits are inlined inside the tile loop instead of using
-    # ``hl.pdl_wait`` at entry, because the down projection must issue its
-    # weight tile before waiting while the gate_up projection must wait before
-    # its first read. Both variants therefore need the same kernel and only the
-    # exit release at the end keeps ``launch_pdl`` set. They stay outside the M
-    # loop below: one wait (or release) per program, not per row tile.
+    # ``hl.pdl_wait`` at entry, because a site that prefetches weights must
+    # issue its weight tile before waiting while a site that does not must wait
+    # before its first read. ``prefetch_weight`` decides which placement this
+    # compiled variant gets; either way the wait stays outside the M loop, so
+    # there is one wait (or release) per program, not per row tile.
     for tile_e, tile_n, outer_k in hl.tile(
         [num_blocks, adjusted_N, K],
         block_size=[1, n_block_size, k_block_size],
     ):
-        if not apply_weights:
-            # Gate_up: every read below (routing ids, counts, weights and
-            # activations) is produced by the preceding routing stage.
+        if not prefetch_weight:
+            # No prefetch: every read below (routing ids, counts, weights and
+            # activations) is produced by the preceding stage.
             hl.inline_triton("tl.extra.cuda.gdc_wait()", args=(), output_like=None)
         if not apply_weights or not fuse_moe_sum:
             # Early release: the next stage reads this kernel's output behind
@@ -654,10 +661,10 @@ def moe_block_mm(
                                         < num_group_n
                                     )[None, :, None],
                                 ).squeeze(-1)
-                            if apply_weights:
-                                # Down projection: wait after the weight tile (and after
-                                # the routing reads above) but before the activation, so
-                                # the prefetch overlaps the preceding stage's tail.
+                            if prefetch_weight:
+                                # Wait after the weight tile (and the routing reads
+                                # above) but before the activation, so the prefetch
+                                # overlaps the preceding stage's tail.
                                 hl.inline_triton(
                                     "tl.extra.cuda.gdc_wait()",
                                     args=(),
@@ -1535,7 +1542,8 @@ def mega_moe_block_mm(
     else:
         big, small = (workspace2, workspace13) if N >= H else (workspace13, workspace2)
         route_cache = small
-    if hidden_states.dtype == current_platform.fp8_dtype():
+    internal_quant = hidden_states.dtype != current_platform.fp8_dtype()
+    if not internal_quant:
         assert a1q_scale is not None
         aq, aq_scale = hidden_states, a1q_scale
     else:
@@ -1549,18 +1557,6 @@ def mega_moe_block_mm(
             current_platform.fp8_dtype(),
             hidden_states.shape,
             (num_tokens, hidden_states.shape[1] // GROUP_K),
-        )
-        fp8_min, fp8_max = get_fp8_min_max()
-        run(
-            _PER_TOKEN_GROUP_FP8_QUANT_CHILD,
-            hidden_states,
-            aq,
-            aq_scale,
-            GROUP_K,
-            1e-10,
-            fp8_min,
-            fp8_max,
-            False,  # scale_ue8m0: hl.dot reads fp32 scales directly
         )
     # Layout outputs, set by the branch that produces them: the aligned layout
     # may carry a per-block packed base (`permuted`), the packed layout always
@@ -1649,6 +1645,25 @@ def mega_moe_block_mm(
             route_block_offs,
         )
 
+    if internal_quant:
+        # Quantize the caller's bf16 activations after routing: the two stages
+        # share no data, so routing's metadata is published without waiting for
+        # this pass. The buffers were carved above, before the first child
+        # launch (a later allocation could take the routing kernel's barrier
+        # semaphore inside a CUDA graph capture).
+        fp8_min, fp8_max = get_fp8_min_max()
+        run(
+            _PER_TOKEN_GROUP_FP8_QUANT_CHILD,
+            hidden_states,
+            aq,
+            aq_scale,
+            GROUP_K,
+            1e-10,
+            fp8_min,
+            fp8_max,
+            False,  # scale_ue8m0: hl.dot reads fp32 scales directly
+        )
+
     # GEMM1: gate_up projection, staged in workspace2 like the Triton baseline
     # (TritonExperts' intermediate_cache1). The fused epilogue writes fp8
     # activations plus per-block scales instead of bf16 rows, both carved out
@@ -1690,6 +1705,7 @@ def mega_moe_block_mm(
             swap_ab_1,
             block_offset,
             permuted,
+            internal_quant,  # prefetch_weight: the input quant precedes this site
         )
     else:
         gate_up = _resize_cache(big, (num_tokens, top_k, N)).view(routed, N)
@@ -1718,6 +1734,7 @@ def mega_moe_block_mm(
             swap_ab_1,
             block_offset,
             permuted,
+            internal_quant,  # prefetch_weight: the input quant precedes this site
         )
 
         # silu_and_mul + per-block fp8 quant, run as a child site so the
@@ -1782,6 +1799,7 @@ def mega_moe_block_mm(
         swap_ab_2,
         block_offset,
         permuted,
+        True,  # prefetch_weight: the down projection always issues its tile first
     )
 
     # Combine: reduce the weighted routed rows over top_k into the layer
