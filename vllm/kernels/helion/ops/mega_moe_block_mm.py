@@ -457,6 +457,10 @@ def moe_block_mm(
         num_blocks = expert_ids.size(0)
         assert num_blocks <= routed
         assert num_blocks * align_block_size >= max_padded
+
+    hl.specialize(max_padded)
+    hl.specialize(num_blocks)
+
     if permuted:
         # The packed layout's rows already are the expert-major rows; the
         # aligned layout needs the per-block packed base row.
