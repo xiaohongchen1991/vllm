@@ -198,10 +198,10 @@ def triton_moe_block_mm(
 ) -> None:
     """Triton full-layer baseline for the composite `mega_moe_block_mm`.
 
-    Requires the fp8 input mode (`fp8_input = True` in the input generator):
-    the activation arrives already quantized with its per-128-group scales, as
-    the layer hands it to `TritonExperts` -- unlike the mega kernel, this
-    baseline does not quantize an unquantized input itself.
+    Takes both input modes: an fp8 activation arrives already quantized
+    with its per-128-group scales, and an unquantized one is quantized here
+    with `moe_kernel_quantize_input` -- the same helper `TritonExperts` uses
+    when it is handed unquantized activations.
 
     Mirrors `TritonExperts.apply` end to end: one config and one
     `_prepare_expert_assignment` feed both GEMMs; GEMM1 writes the bf16
@@ -230,15 +230,26 @@ def triton_moe_block_mm(
     routed = num_tokens * top_k
     H = w2.shape[1]
 
-    if hidden_states.dtype != torch.float8_e4m3fn or a1q_scale is None:
-        raise NotImplementedError(
-            "The Triton fused_moe block-scaled baseline requires the fp8 input "
-            f"mode (fp8_input = True), got {hidden_states.dtype} activations."
-        )
-
     # moe_block_mm quantizes with 128x128 weight blocks and 1x128 act groups.
     block_shape = [128, 128]
     compute_type = tl.bfloat16
+
+    if hidden_states.dtype == torch.float8_e4m3fn:
+        assert a1q_scale is not None
+        aq, aq_scale = hidden_states, a1q_scale
+    else:
+        # The same internal quantization TritonExperts applies when it is handed
+        # an unquantized activation (block-scaled fp8: one f32 scale per
+        # 128-group of K), so this baseline matches the production path for both
+        # input modes.
+        assert a1q_scale is None
+        aq, aq_scale = moe_kernel_quantize_input(
+            hidden_states,
+            None,
+            torch.float8_e4m3fn,
+            False,  # per_act_token_quant: one scale per 128-group, not per token
+            block_shape,
+        )
 
     # One config + one assignment, computed exactly as TritonExperts.apply
     # does for the full MoE.
@@ -260,10 +271,10 @@ def triton_moe_block_mm(
     # intermediate_cache1 role), in routed (offs_token) order.
     gate_up = _resize_cache(workspace2, (num_tokens, top_k, N))
     invoke_fused_moe_triton_kernel(
-        hidden_states,
+        aq,
         w1,
         gate_up,
-        a1q_scale,
+        aq_scale,
         w1_scale,
         None,
         sorted_ids,
