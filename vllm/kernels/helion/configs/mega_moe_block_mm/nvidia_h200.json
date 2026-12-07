@@ -4541,9 +4541,9 @@
     "config": {
       "root": {
         "permuted": true,
-        "swap_ab_1": true,
-        "swap_ab_2": true,
-        "align_block_size": 16,
+        "swap_ab_1": false,
+        "swap_ab_2": false,
+        "align_block_size": 32,
         "fuse_moe_sum": true,
         "split_k_1": 1,
         "split_k_2": 1,
@@ -4553,7 +4553,7 @@
         "moe_route.0": {
           "block_sizes": [
             32,
-            512,
+            256,
             64
           ],
           "range_unroll_factors": [
@@ -4587,7 +4587,7 @@
             "last",
             "last",
             "",
-            "last",
+            "",
             "last",
             "last",
             "last",
@@ -4608,9 +4608,9 @@
             "pointer",
             "tensor_descriptor",
             "pointer",
+            "tensor_descriptor",
             "pointer",
-            "pointer",
-            "pointer",
+            "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
@@ -4623,7 +4623,7 @@
           "pid_type": "persistent_blocked",
           "cross_loop_pipeline": "static",
           "num_sm_multiplier": 1,
-          "maxnreg": 128,
+          "maxnreg": 32,
           "host_tensor_descriptors": false
         },
         "per_token_group_fp8_quant.0": {
@@ -4670,18 +4670,18 @@
         },
         "moe_block_mm.0": {
           "block_sizes": [
-            16,
+            64,
             128
           ],
           "loop_orders": [
             [
-              0,
               1,
-              2
+              2,
+              0
             ]
           ],
           "l2_groupings": [
-            32
+            1
           ],
           "range_unroll_factors": [
             0,
@@ -4710,25 +4710,23 @@
             "last",
             "last",
             "",
-            "first",
-            "",
-            "",
             "last",
+            "",
+            "",
             "last"
           ],
-          "num_warps": 4,
-          "num_stages": 3,
+          "num_warps": 8,
+          "num_stages": 4,
           "indexing": [
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
-            "pointer",
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
-            "pointer",
+            "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor"
@@ -4756,7 +4754,6 @@
           "range_unroll_factors": [
             0
           ],
-          "range_warp_specializes": [],
           "range_num_stages": [
             0
           ],
@@ -4767,8 +4764,8 @@
             null
           ],
           "load_eviction_policies": [
-            "",
-            "",
+            "last",
+            "last",
             "last",
             "last"
           ],
@@ -4778,18 +4775,19 @@
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
-            "pointer",
+            "tensor_descriptor",
             "pointer",
             "pointer"
           ],
-          "atomic_indexing": [],
           "pid_type": "flat",
-          "host_tensor_descriptors": false
+          "host_tensor_descriptors": false,
+          "atomic_indexing": [],
+          "range_warp_specializes": []
         },
         "moe_block_mm.1": {
           "block_sizes": [
-            16,
-            128
+            64,
+            64
           ],
           "loop_orders": [
             [
@@ -4830,22 +4828,20 @@
             "",
             "",
             "",
-            "",
             ""
           ],
           "num_warps": 4,
           "num_stages": 3,
           "indexing": [
+            "pointer",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "pointer",
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
-            "tensor_descriptor",
-            "tensor_descriptor",
-            "tensor_descriptor",
-            "tensor_descriptor",
-            "tensor_descriptor",
-            "tensor_descriptor",
-            "tensor_descriptor",
+            "pointer",
+            "pointer",
             "tensor_descriptor"
           ],
           "pid_type": "flat",
@@ -4886,8 +4882,8 @@
           ],
           "load_eviction_policies": [
             "last",
-            "last",
-            "last"
+            "",
+            ""
           ],
           "num_warps": 2,
           "num_stages": 6,
@@ -4920,7 +4916,7 @@
         "permuted": true,
         "swap_ab_1": false,
         "swap_ab_2": false,
-        "align_block_size": 0,
+        "align_block_size": 64,
         "fuse_moe_sum": true,
         "split_k_1": 1,
         "split_k_2": 1,
@@ -4930,14 +4926,14 @@
         "moe_route.0": {
           "block_sizes": [
             32,
-            32,
-            64
+            64,
+            32
           ],
           "range_unroll_factors": [
+            1,
             2,
-            1,
-            1,
-            1
+            4,
+            3
           ],
           "range_warp_specializes": [],
           "range_num_stages": [
@@ -4948,23 +4944,23 @@
           ],
           "range_multi_buffers": [
             true,
-            true,
             false,
-            false
-          ],
-          "range_flattens": [
             true,
-            null,
-            null,
             true
           ],
+          "range_flattens": [
+            false,
+            true,
+            null,
+            null
+          ],
           "load_eviction_policies": [
-            "last",
             "",
-            "last",
-            "last",
-            "last",
-            "last",
+            "",
+            "",
+            "",
+            "",
+            "",
             "",
             "",
             "",
@@ -4973,26 +4969,26 @@
           "num_warps": 1,
           "num_stages": 7,
           "indexing": [
-            "pointer",
             "tensor_descriptor",
-            "pointer",
-            "pointer",
-            "pointer",
-            "pointer",
             "tensor_descriptor",
-            "pointer",
-            "pointer",
             "tensor_descriptor",
-            "pointer",
-            "pointer",
-            "pointer",
-            "pointer",
             "tensor_descriptor",
-            "pointer",
-            "pointer",
-            "pointer",
-            "pointer",
-            "pointer"
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor"
           ],
           "atomic_indexing": [
             "pointer"
@@ -5035,12 +5031,12 @@
           "num_warps": 2,
           "num_stages": 2,
           "indexing": [
-            "tensor_descriptor",
             "pointer",
-            "tensor_descriptor"
+            "pointer",
+            "pointer"
           ],
           "pid_type": "flat",
-          "host_tensor_descriptors": true,
+          "host_tensor_descriptors": false,
           "atomic_indexing": [],
           "range_warp_specializes": []
         },
@@ -5062,7 +5058,7 @@
           "range_unroll_factors": [
             0,
             0,
-            2
+            4
           ],
           "range_num_stages": [
             0,
@@ -5071,46 +5067,44 @@
           ],
           "range_multi_buffers": [
             null,
-            null,
+            false,
             false
           ],
           "range_flattens": [
             null,
-            null,
-            false
+            true,
+            true
           ],
           "load_eviction_policies": [
-            "",
-            "first",
-            "",
-            "",
-            "",
-            "first",
-            "",
+            "last",
+            "last",
+            "last",
+            "last",
+            "last",
             "",
             "",
             "",
-            "first"
+            "last",
+            "last"
           ],
           "num_warps": 8,
           "num_stages": 4,
           "indexing": [
             "tensor_descriptor",
-            "pointer",
-            "tensor_descriptor",
-            "tensor_descriptor",
-            "pointer",
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
-            "pointer",
-            "pointer",
-            "pointer",
-            "pointer"
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor"
           ],
           "pid_type": "flat",
-          "host_tensor_descriptors": false,
+          "host_tensor_descriptors": true,
           "atomic_indexing": [],
           "range_warp_specializes": []
         },
@@ -5132,7 +5126,6 @@
           "range_unroll_factors": [
             0
           ],
-          "range_warp_specializes": [],
           "range_num_stages": [
             0
           ],
@@ -5146,21 +5139,22 @@
             "",
             "",
             "first",
-            "last"
+            ""
           ],
           "num_warps": 16,
           "num_stages": 8,
           "indexing": [
             "tensor_descriptor",
             "tensor_descriptor",
-            "pointer",
-            "pointer",
             "tensor_descriptor",
-            "pointer"
+            "tensor_descriptor",
+            "pointer",
+            "tensor_descriptor"
           ],
-          "atomic_indexing": [],
           "pid_type": "flat",
-          "host_tensor_descriptors": true
+          "host_tensor_descriptors": false,
+          "atomic_indexing": [],
+          "range_warp_specializes": []
         },
         "moe_block_mm.1": {
           "block_sizes": [
@@ -5179,7 +5173,7 @@
           ],
           "range_unroll_factors": [
             0,
-            0,
+            1,
             1
           ],
           "range_num_stages": [
@@ -5189,39 +5183,37 @@
           ],
           "range_multi_buffers": [
             null,
-            false,
+            null,
             null
           ],
           "range_flattens": [
             null,
-            false,
-            null
+            null,
+            false
           ],
           "load_eviction_policies": [
-            "last",
-            "first",
-            "last",
-            "last",
-            "last",
-            "first",
             "",
-            "last",
-            "last",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
             ""
           ],
           "num_warps": 4,
           "num_stages": 3,
           "indexing": [
+            "pointer",
+            "pointer",
+            "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
             "pointer",
-            "tensor_descriptor",
             "pointer",
-            "tensor_descriptor",
-            "tensor_descriptor",
-            "tensor_descriptor",
             "tensor_descriptor"
           ],
           "pid_type": "flat",
@@ -5246,30 +5238,30 @@
           ],
           "range_unroll_factors": [
             0,
-            3
+            1
           ],
           "range_num_stages": [
             0,
-            3
+            4
           ],
           "range_multi_buffers": [
             null,
-            false
+            true
           ],
           "range_flattens": [
             null,
-            false
+            null
           ],
           "load_eviction_policies": [
-            "last",
-            "last",
-            "last"
+            "",
+            "",
+            ""
           ],
           "num_warps": 4,
           "num_stages": 4,
           "indexing": [
             "pointer",
-            "tensor_descriptor",
+            "pointer",
             "pointer",
             "pointer"
           ],
@@ -9659,28 +9651,28 @@
         "permuted": true,
         "swap_ab_1": true,
         "swap_ab_2": true,
-        "align_block_size": 16,
+        "align_block_size": 32,
         "fuse_moe_sum": true,
-        "split_k_1": 1,
+        "split_k_1": 2,
         "split_k_2": 1,
         "fuse_act_quant": false
       },
       "children": {
         "moe_route.0": {
           "block_sizes": [
-            16,
-            256,
+            64,
+            128,
             32
           ],
           "range_unroll_factors": [
             1,
+            2,
             4,
-            4,
-            3
+            2
           ],
           "range_warp_specializes": [],
           "range_num_stages": [
-            0,
+            2,
             0,
             0,
             0
@@ -9689,11 +9681,11 @@
             true,
             false,
             false,
-            true
+            false
           ],
           "range_flattens": [
             false,
-            null,
+            true,
             null,
             null
           ],
@@ -9702,32 +9694,32 @@
             "last",
             "last",
             "last",
-            "",
             "first",
-            "first",
-            ""
+            "last",
+            "last",
+            "last"
           ],
-          "num_warps": 16,
+          "num_warps": 8,
           "num_stages": 7,
           "indexing": [
             "pointer",
             "pointer",
-            "tensor_descriptor",
             "pointer",
-            "tensor_descriptor",
-            "tensor_descriptor",
-            "tensor_descriptor",
-            "tensor_descriptor",
-            "tensor_descriptor",
             "pointer",
-            "tensor_descriptor",
+            "pointer",
+            "pointer",
+            "pointer",
+            "pointer",
+            "pointer",
             "pointer",
             "tensor_descriptor",
             "pointer",
+            "pointer",
+            "pointer",
             "tensor_descriptor",
+            "pointer",
             "tensor_descriptor",
-            "tensor_descriptor",
-            "tensor_descriptor"
+            "pointer"
           ],
           "atomic_indexing": [
             "pointer"
@@ -9766,7 +9758,7 @@
             null
           ],
           "load_eviction_policies": [
-            "last"
+            "first"
           ],
           "num_warps": 16,
           "num_stages": 4,
@@ -9782,8 +9774,8 @@
         },
         "moe_block_mm.0": {
           "block_sizes": [
-            16,
-            128
+            32,
+            256
           ],
           "loop_orders": [
             [
@@ -9793,7 +9785,7 @@
             ]
           ],
           "l2_groupings": [
-            8
+            2
           ],
           "range_unroll_factors": [
             0,
@@ -9808,7 +9800,7 @@
           "range_multi_buffers": [
             null,
             null,
-            true
+            null
           ],
           "range_flattens": [
             null,
@@ -9820,28 +9812,28 @@
             "last",
             "last",
             "last",
+            "first",
             "last",
-            "",
-            "",
-            "",
-            "",
+            "last",
+            "last",
+            "last",
             ""
           ],
           "num_warps": 4,
-          "num_stages": 3,
+          "num_stages": 6,
           "indexing": [
             "tensor_descriptor",
-            "pointer",
-            "pointer",
-            "pointer",
+            "tensor_descriptor",
             "tensor_descriptor",
             "pointer",
             "tensor_descriptor",
-            "pointer",
             "tensor_descriptor",
-            "pointer",
             "tensor_descriptor",
-            "pointer"
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor",
+            "tensor_descriptor"
           ],
           "pid_type": "flat",
           "host_tensor_descriptors": true,
@@ -9866,7 +9858,6 @@
           "range_unroll_factors": [
             0
           ],
-          "range_warp_specializes": [],
           "range_num_stages": [
             0
           ],
@@ -9878,7 +9869,7 @@
           ],
           "load_eviction_policies": [
             "last",
-            "first"
+            "last"
           ],
           "num_warps": 8,
           "num_stages": 8,
@@ -9886,16 +9877,17 @@
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
-            "tensor_descriptor"
+            "pointer"
           ],
-          "atomic_indexing": [],
           "pid_type": "flat",
-          "host_tensor_descriptors": false
+          "host_tensor_descriptors": false,
+          "atomic_indexing": [],
+          "range_warp_specializes": []
         },
         "moe_block_mm.1": {
           "block_sizes": [
-            16,
-            128
+            32,
+            64
           ],
           "loop_orders": [
             [
@@ -9905,7 +9897,7 @@
             ]
           ],
           "l2_groupings": [
-            2
+            1
           ],
           "range_unroll_factors": [
             0,
@@ -9924,11 +9916,10 @@
           ],
           "range_flattens": [
             null,
-            false,
+            true,
             false
           ],
           "load_eviction_policies": [
-            "",
             "",
             "",
             "",
@@ -9940,18 +9931,17 @@
             ""
           ],
           "num_warps": 4,
-          "num_stages": 1,
+          "num_stages": 3,
           "indexing": [
             "pointer",
             "tensor_descriptor",
-            "pointer",
-            "pointer",
             "tensor_descriptor",
             "tensor_descriptor",
             "tensor_descriptor",
-            "pointer",
-            "pointer",
             "tensor_descriptor",
+            "tensor_descriptor",
+            "pointer",
+            "pointer",
             "pointer"
           ],
           "pid_type": "flat",
@@ -9984,14 +9974,14 @@
           ],
           "range_multi_buffers": [
             null,
-            false
+            null
           ],
           "range_flattens": [
             null,
             null
           ],
           "load_eviction_policies": [
-            "last"
+            "first"
           ],
           "num_warps": 8,
           "num_stages": 7,
@@ -10022,7 +10012,7 @@
         "permuted": true,
         "swap_ab_1": false,
         "swap_ab_2": false,
-        "align_block_size": 0,
+        "align_block_size": 64,
         "fuse_moe_sum": true,
         "split_k_1": 1,
         "split_k_2": 1,
@@ -10031,9 +10021,9 @@
       "children": {
         "moe_route.0": {
           "block_sizes": [
-            32,
+            128,
             512,
-            128
+            64
           ],
           "range_unroll_factors": [
             1,
@@ -10151,8 +10141,8 @@
           "loop_orders": [
             [
               1,
-              2,
-              0
+              0,
+              2
             ]
           ],
           "l2_groupings": [
@@ -10160,7 +10150,7 @@
           ],
           "range_unroll_factors": [
             0,
-            0,
+            1,
             4
           ],
           "range_num_stages": [
@@ -10184,7 +10174,7 @@
             "last",
             "last",
             "last",
-            "",
+            "last",
             "",
             "last",
             "last",
@@ -10229,7 +10219,6 @@
           "range_unroll_factors": [
             0
           ],
-          "range_warp_specializes": [],
           "range_num_stages": [
             0
           ],
@@ -10251,9 +10240,10 @@
             "tensor_descriptor",
             "tensor_descriptor"
           ],
-          "atomic_indexing": [],
           "pid_type": "flat",
-          "host_tensor_descriptors": false
+          "host_tensor_descriptors": false,
+          "atomic_indexing": [],
+          "range_warp_specializes": []
         },
         "moe_block_mm.1": {
           "block_sizes": [
@@ -10299,11 +10289,10 @@
             "",
             "",
             "",
-            "",
             ""
           ],
           "num_warps": 4,
-          "num_stages": 3,
+          "num_stages": 2,
           "indexing": [
             "pointer",
             "pointer",
@@ -10314,7 +10303,6 @@
             "tensor_descriptor",
             "pointer",
             "pointer",
-            "tensor_descriptor",
             "tensor_descriptor"
           ],
           "pid_type": "flat",
