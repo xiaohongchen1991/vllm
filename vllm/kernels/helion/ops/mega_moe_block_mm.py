@@ -497,7 +497,16 @@ def moe_block_mm(
     qtype_min = -qtype_max
     min_scaling_factor = 1.0 / (qtype_max * 512.0)
 
-    m_block_size = hl.register_block_size(num_tokens)
+    # The M tile must cover a whole block: the aligned layout's block holds
+    # exactly align_block_size rows, while a packed block (one per expert) holds
+    # that expert's whole routed count, whose worst case is num_tokens (every
+    # token routing to it). Flooring at that keeps the M loop a single
+    # iteration; an explicit config that asks for a smaller tile is normalized
+    # onto the floor. The ceiling stays the token count in both layouts.
+    min_m_block_size = (
+        helion.next_power_of_2(num_tokens) if packed else align_block_size
+    )
+    m_block_size = hl.register_block_size(min_m_block_size, num_tokens)
     n_block_size = hl.register_block_size(min_n_block_size, adjusted_N)
 
     # Grid-dependency waits are inlined inside the tile loop instead of using
