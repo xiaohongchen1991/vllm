@@ -529,6 +529,52 @@ def _site_length(site: _Site) -> int:
     return sum(len(value) for value in section.values() if isinstance(value, list))
 
 
+def _block_size_specs(spec: Any) -> list[Any]:
+    """The child spec's block-size specs, in registration order."""
+    return list(spec.block_sizes)
+
+
+def _widen_block_sizes(
+    spec: Any, branches: Sequence[Any]
+) -> list[tuple[str, int, int]]:
+    """Widen `spec`'s block-size ranges to the union over the root branches.
+
+    A child kernel registers its tile bounds while the body traces it, so they
+    are the bounds of whichever root branch that trace took (a packed default
+    floors the M tile at `next_pow2(num_tokens)`, hiding the aligned branch's
+    smaller tiles; a fused epilogue caps the N tile at `adjusted_N`). The search
+    spec comes from the default branch, so values only another branch admits
+    would never be proposed. Widening the search range is safe: every branch
+    still normalizes a compiled candidate to its own bounds, and a value a branch
+    does not admit is clamped there rather than rejected.
+
+    Args:
+        spec: The child site's spec to widen, mutated in place.
+        branches: The other surveyed branches' specs for the same site.
+
+    Returns:
+        `(field, before, after)` for each range that grew.
+
+    """
+    changed: list[tuple[str, int, int]] = []
+    chosen = _block_size_specs(spec)
+    for other in branches:
+        for index, theirs in enumerate(_block_size_specs(other)):
+            if index >= len(chosen):
+                continue
+            mine = chosen[index]
+            low = min(mine.min_size, theirs.min_size)
+            high = max(mine.max_size, theirs.max_size)
+            if low != mine.min_size:
+                changed.append((f"block_sizes[{index}].min", mine.min_size, low))
+                mine.min_size = low
+                mine.autotuner_min = min(mine.autotuner_min, low)
+            if high != mine.max_size:
+                changed.append((f"block_sizes[{index}].max", mine.max_size, high))
+                mine.max_size = high
+    return changed
+
+
 def _alternative_root_values(fragment: ConfigSpecFragment) -> list[Any]:
     """The other branch a root tunable can select, if it has one.
 
@@ -1275,6 +1321,7 @@ class CompositeKernel:
         default_length = dict(best_length)
         order = [site.name for site in bound.sites]
         widened: dict[str, list[int]] = {}
+        branch_specs: dict[str, list[Any]] = {}
         for combo in _alternative_root_combos(root_fragments):
             try:
                 alternative, _ = self._bind_once(args, combo)
@@ -1288,6 +1335,7 @@ class CompositeKernel:
                 )
                 continue
             for site in alternative.sites:
+                branch_specs.setdefault(site.name, []).append(site.spec)
                 length = _site_length(site)
                 if length <= best_length.get(site.name, -1):
                     continue
@@ -1296,14 +1344,28 @@ class CompositeKernel:
                 widened[site.name] = [default_length.get(site.name, 0), length]
                 if site.name not in order:
                     order.append(site.name)
-        if not widened:
+        ranges: dict[str, list[tuple[str, int, int]]] = {}
+        for name, site in best.items():
+            changes = _widen_block_sizes(site.spec, branch_specs.get(name, ()))
+            if changes:
+                ranges[name] = changes
+        if not widened and not ranges:
             return bound
-        logger.info(
-            "Composite '%s': widened %d site space(s) to the longest root branch: %s",
-            self.name,
-            len(widened),
-            {name: span for name, span in sorted(widened.items())},
-        )
+        if ranges:
+            logger.info(
+                "Composite '%s': widened the tile search range(s) over the root "
+                "branches: %s",
+                self.name,
+                {name: changes for name, changes in sorted(ranges.items())},
+            )
+        if widened:
+            logger.info(
+                "Composite '%s': widened %d site space(s) to the longest root "
+                "branch: %s",
+                self.name,
+                len(widened),
+                {name: span for name, span in sorted(widened.items())},
+            )
         return BoundCompositeKernel(
             self, args, [best[name] for name in order], root_fragments
         )

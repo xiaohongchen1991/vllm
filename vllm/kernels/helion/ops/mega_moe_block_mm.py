@@ -241,6 +241,12 @@ STAGE_PLAN = CompositeStagePlan(
     ),
     final_stage=True,
     final_stage_kwargs={"min_improvement_delta": 0.005, "polish_rounds": 2},
+    # Bind the other branch of each root tunable too: the sites' structure
+    # spaces and their tile ranges (m/n block sizes) are fixed at trace time,
+    # so a search built on the default branch alone cannot propose the values
+    # another branch admits (see `_widen_block_sizes`). Costs one body pass per
+    # root tunable at bind time.
+    survey_root=True,
 )
 
 
@@ -501,11 +507,10 @@ def moe_block_mm(
     # exactly align_block_size rows, while a packed block (one per expert) holds
     # that expert's whole routed count, whose worst case is num_tokens (every
     # token routing to it). Flooring at that keeps the M loop a single
-    # iteration; an explicit config that asks for a smaller tile is normalized
-    # onto the floor. The ceiling stays the token count in both layouts.
-    min_m_block_size = (
-        helion.next_power_of_2(num_tokens) if packed else align_block_size
-    )
+    # iteration. The bounds registered here are this traced branch's: they clamp
+    # a compiled config to what the branch can use, and the composite widens the
+    # *search* range over the root branches it surveys (see `_widen_block_sizes`).
+    min_m_block_size = helion.next_power_of_2(num_tokens) if packed else 1
     m_block_size = hl.register_block_size(min_m_block_size, num_tokens)
     n_block_size = hl.register_block_size(min_n_block_size, adjusted_N)
 
