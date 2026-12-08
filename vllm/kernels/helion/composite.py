@@ -134,6 +134,8 @@ _COMPOSITE_MANAGED_AUTOTUNE_KEYS = frozenset(
         "autotune_ignore_errors",
         "autotune_precompile",
         "autotune_seed_configs",
+        # A stage flag rather than a search setting: read by the stage driver.
+        "free_codegen_pins",
     }
 )
 
@@ -191,8 +193,8 @@ class CompositeStagePlan:
     The stages run in order, each a full autotune pass, and the run ends with
     an implied final stage that frees only `_STAGE_PINS` for every site with
     everything else pinned at the last winner. Pass `final_stage=False` to
-    drop that implied stage and fold its codegen-shape keys into every declared
-    stage instead.
+    drop that implied stage; the declared stages then free the codegen shape of
+    the sites they name (see `free_codegen_pins`).
 
     A stage may carry an optional trailing mapping of autotune overrides::
 
@@ -206,8 +208,11 @@ class CompositeStagePlan:
     Keys are any `helion.Settings` field (`autotune_effort`,
     `autotune_initial_population_strategy`, ...) or any `LFBOTreeSearch`
     constructor parameter (`initial_population`, `copies`,
-    `min_improvement_delta`, ...). `final_stage_kwargs` does the same for
-    the implied final stage.
+    `min_improvement_delta`, ...), plus the composite's own
+    `free_codegen_pins`: with it a stage also frees `_STAGE_PINS` (indexing,
+    eviction hints, `range_*`, ...) for the sites it names, so one stage can
+    retune a site whole. `final_stage_kwargs` does the same for the implied
+    final stage.
 
     Example -- tune the layout against the default structure, then the
     structure and root against that layout::
@@ -288,6 +293,23 @@ class CompositeStagePlan:
     def autotune_kwargs(self, index: int) -> Mapping[str, Any]:
         """The per-stage autotune overrides carried by stage `index`."""
         return self.stage_autotune_kwargs[index]
+
+    def stage_codegen_pins(self, index: int) -> tuple[bool, dict[str, Any]]:
+        """Whether stage `index` also frees `_STAGE_PINS`, and its search kwargs.
+
+        A stage frees the codegen shape of the sites it names with
+        `{"free_codegen_pins": True}`; without that key the plan-wide default
+        applies (`not final_stage`: with the implied final stage present, the
+        declared stages hold the codegen shape back so the implied stage can
+        tune it).
+        """
+        kwargs = dict(self.stage_autotune_kwargs[index])
+        flag = kwargs.pop("free_codegen_pins", not self.final_stage)
+        if not isinstance(flag, bool):
+            raise ValueError(
+                f"A stage's free_codegen_pins must be a bool, got {flag!r}"
+            )
+        return flag, kwargs
 
     def free_groups(self, index: int, groups: Sequence[str]) -> dict[str, bool]:
         """The stage's partition: which of `groups` it searches.
@@ -1732,9 +1754,10 @@ class CompositeKernel:
         keeps only its codegen-shape keys pinned (`_STAGE_PINS`),
         so the stage's compiled-kernel count stays proportional to the primary
         dimensions it explores; a pinned site is frozen over its entire space.
-        With `free_codegen_pins` the stage searches `_STAGE_PINS` too: a
-        free site keeps its full space and a pinned site is frozen except for
-        those keys, matching the implied final stage.
+        With `free_codegen_pins` the stage searches `_STAGE_PINS` too: the
+        sites it frees keep their full space. A site the stage does not name is
+        frozen whole either way -- only the implied final stage, which names no
+        site, frees `_STAGE_PINS` for every site.
         """
         overrides: dict[str, Any] = {}
         # A pinned root follows the seed-derived values, or the kernel's
@@ -1779,14 +1802,7 @@ class CompositeKernel:
                         )
                     )
                 continue
-            complete = self._pinned_section(name, section, sites)
-            if free_codegen_pins:
-                complete = {
-                    key: value
-                    for key, value in complete.items()
-                    if key.rsplit(".", 1)[1] not in _STAGE_PINS
-                }
-            overrides.update(complete)
+            overrides.update(self._pinned_section(name, section, sites))
         return overrides
 
     def _final_overrides(
@@ -1849,10 +1865,11 @@ class CompositeKernel:
         tunable taking the opposite action (see that class), and the run ends
         with an implied stage that frees the codegen-shape keys for every site
         and freezes everything else at the winner. A plan with
-        `final_stage=False` drops that stage and frees the codegen-shape keys
-        in every declared stage instead. A kernel without a plan runs
-        the two-stage schedule, i.e. an empty plan: everything free, then the
-        codegen shape free and everything else frozen.
+        `final_stage=False` drops that stage; the declared stages then free the
+        codegen shape of the sites they name (a stage's `free_codegen_pins`).
+        A kernel without a plan runs the two-stage schedule, i.e. an empty plan:
+        everything free, then the codegen shape free and everything else
+        frozen.
 
         Each stage is seeded with the previous winner and re-measures it, and
         its space contains that winner, so the returned config is never worse
@@ -1888,7 +1905,7 @@ class CompositeKernel:
         best: helion.Config | None = None
         for index in range(len(plan.stages)):
             free = plan.free_groups(index, groups)
-            free_codegen_pins = not plan.final_stage
+            free_codegen_pins, stage_kwargs = plan.stage_codegen_pins(index)
             overrides = self._stage_overrides(
                 bound,
                 values,
@@ -1906,7 +1923,7 @@ class CompositeKernel:
                 autotune_effort,
                 overrides,
                 seed=_stage_seeds(self._project_seeds(search_seeds, overrides), best),
-                autotune_kwargs=plan.autotune_kwargs(index),
+                autotune_kwargs=stage_kwargs,
             )
             logger.info(
                 "Composite '%s': stage %d/%d (%s) best %.4fms",
