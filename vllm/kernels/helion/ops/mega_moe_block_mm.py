@@ -17,10 +17,10 @@ the `moe_sum` combine reduces the weighted rows over top_k, so the composite
 models the complete MoE layer end to end, mirroring `TritonExperts.apply`
 (and the custom Triton baseline).
 
-`permuted`, `fuse_moe_sum` and `m_block_size` are root tunables
+`permuted`, `fuse_moe_sum` and `align_block_size` are root tunables
 (`run.tunable`) and configs are exchanged across shapes, so a tunable never
 disappears from the schema.
-`m_block_size` is the alignment block size -- the routed rows of one
+`align_block_size` is the alignment block size -- the routed rows of one
 aligned block, shared by `moe_align_block_size` and both GEMM sites
 (Triton fused_moe's `BLOCK_SIZE_M`); its default keeps the
 one-block-per-expert-segment layout of `next_power_of_two(num_tokens)`.
@@ -52,13 +52,13 @@ helion's own `LFBOTreeSearch`, measuring every candidate end to end::
     python scripts/autotune_helion_kernels.py --kernels mega_moe_block_mm
 
 The composite owns the routing and the scratch buffers: it runs the
-`moe_route` child kernel once at the root-tuned `m_block_size` (both GEMMs
-consume that alignment; at `m_block_size == 1` with no expert map the dense
+`moe_route` child kernel once at the root-tuned `align_block_size` (both GEMMs
+consume that alignment; at `align_block_size == 1` with no expert map the dense
 layout needs no kernel) and views the preallocated workspace caches for every
 stage buffer instead of allocating: the wider-row cache hosts GEMM1's gate_up
 and then GEMM2's staged output, and the other hosts the routing scratch and
 then the act-quant outputs (each is dead before the next is written). At
-`m_block_size == 1` the alignment is skipped: every routed slot is its own
+`align_block_size == 1` the alignment is skipped: every routed slot is its own
 block, so the GEMMs take the dense layout (`sorted_token_ids=None`) and
 derive slot = block in-kernel (Triton fused_moe's
 `naive_block_assignment`), with `expert_ids` the flat `topk_ids` view.
@@ -95,7 +95,7 @@ if not has_helion():
 import helion
 import helion.language as hl
 from helion._testing import assert_close_with_mismatch_tolerance
-from helion.autotuner import BooleanFragment, EnumFragment, PowerOfTwoFragment
+from helion.autotuner import BooleanFragment, PowerOfTwoFragment
 
 from vllm import _custom_ops as ops
 from vllm.kernels.helion.composite import FREE, PIN, CompositeStagePlan
@@ -259,13 +259,9 @@ def _align_sizes(
     the aligned layout pads at most `min(local_num_experts, numel)` experts to
     `align_block_size` rows: `numel * align_block_size` while there are
     fewer slots than local experts, and `numel + local_num_experts *
-    (align_block_size - 1)` after that. The packed layout
-    (`align_block_size == 0`) has one block per local expert and no padding, so
-    it is exactly `numel` rows in `local_num_experts` blocks.
+    (align_block_size - 1)` after that.
     """
     numel = num_tokens * top_k
-    if align_block_size == 0:
-        return numel, local_num_experts
     if numel < local_num_experts:
         max_padded = numel * align_block_size
     else:
@@ -294,10 +290,10 @@ def moe_block_mm(
     w: torch.Tensor,  # [E, N, K] fp8
     w_scale: torch.Tensor,  # [E, N // 128, K // 128]
     sorted_token_ids: torch.Tensor | None,  # align output, int32; None = dense layout
-    expert_ids: torch.Tensor | None,  # align output, int32; None = packed layout
+    expert_ids: torch.Tensor,  # align output, int32; the dense layout's flat ids
     num_tokens: int,
     top_k: int,  # real model top_k (routed experts per token)
-    align_block_size: hl.constexpr,  # rows per aligned block; 0 = one block per expert
+    align_block_size: hl.constexpr,  # routed rows per aligned block (one M tile)
     split_k: hl.constexpr,
     num_tokens_post_padded: torch.Tensor,  # [1] int32: padded routed-slot count
     topk_weights: torch.Tensor | None = None,  # [num_tokens, top_k] routed weights
@@ -309,9 +305,6 @@ def moe_block_mm(
     # tunable so the branch resolves at trace time: only the selected orientation
     # is traced.
     swap_ab: hl.constexpr = False,
-    # [num_local_experts + 1] int32: packed layout only, the experts' exclusive
-    # row offsets (`block_offset[e + 1] - block_offset[e]` is expert e's count).
-    block_offset: torch.Tensor | None = None,
     # Expert-major intermediate: the gate_up writes the block's packed rows and
     # the down projection reads them back. An input rather than a tunable so the
     # branch resolves at trace time.
@@ -373,8 +366,8 @@ def moe_block_mm(
     # Permuted intermediate: the gate_up projection (topk_weights is None)
     # writes its output to the block's packed rows and the down projection reads
     # them back. A block's lanes are one expert's consecutive ranks, so lane i
-    # of block b is row `block_base[b] + i` -- or just the packed row itself when
-    # every expert is one block. The activations the gate_up reads stay the
+    # of block b is row `block_base[b] + i`. The activations the gate_up reads
+    # stay the
     # caller's token-order rows, and the down projection scatters its weighted
     # output to the routed slots' token-order rows, so the combine is a
     # contiguous moe_sum.
@@ -398,9 +391,8 @@ def moe_block_mm(
         assert topk_weights_flat.numel() == routed
         assert topk_weights_flat.dtype.is_floating_point
 
-    if expert_ids is not None:
-        assert expert_ids.ndim == 1
-        assert expert_ids.dtype == torch.int32
+    assert expert_ids.ndim == 1
+    assert expert_ids.dtype == torch.int32
     if sorted_token_ids is not None:
         assert sorted_token_ids.ndim == 1
         assert sorted_token_ids.dtype == torch.int32
@@ -447,37 +439,21 @@ def moe_block_mm(
     # (Triton fused_moe's naive_block_assignment): block b is routed slot b
     # with no padding, the slot mapping is derived in-kernel, and expert_ids is
     # the caller's flat topk_ids view.
-    #
-    # Packed layout (`align_block_size == 0`): one block per local expert, the
-    # expert's rows dense from `block_offset[e]`, and no expert_ids at all (the
-    # block index is the local expert). The grid is then exactly the experts.
-    packed = align_block_size == 0
-    if packed:
-        assert block_offset is not None
-        assert block_offset.numel() == E + 1
-        assert expert_ids is None
-        assert sorted_token_ids is not None
-        num_blocks = E
+    if sorted_token_ids is None:
+        assert align_block_size == 1
         max_padded = routed
     else:
-        assert block_offset is None
-        assert expert_ids is not None
-        if sorted_token_ids is None:
-            assert align_block_size == 1
-            max_padded = routed
-        else:
-            max_padded = sorted_token_ids.size(0)
-        num_blocks = expert_ids.size(0)
-        assert num_blocks <= routed
-        assert num_blocks * align_block_size >= max_padded
+        max_padded = sorted_token_ids.size(0)
+    num_blocks = expert_ids.size(0)
+    assert num_blocks <= routed
+    assert num_blocks * align_block_size >= max_padded
 
     hl.specialize(max_padded)
     hl.specialize(num_blocks)
 
     if permuted:
-        # The packed layout's rows already are the expert-major rows; the
-        # aligned layout needs the per-block packed base row.
-        assert packed or block_base is not None
+        # The expert-major intermediate needs every block's packed base row.
+        assert block_base is not None
 
     k_block_size = helion.next_power_of_2(helion.cdiv(K, split_k))
 
@@ -503,15 +479,11 @@ def moe_block_mm(
     qtype_min = -qtype_max
     min_scaling_factor = 1.0 / (qtype_max * 512.0)
 
-    # The M tile must cover a whole block: the aligned layout's block holds
-    # exactly align_block_size rows, while a packed block (one per expert) holds
-    # that expert's whole routed count, whose worst case is num_tokens (every
-    # token routing to it). Flooring at that keeps the M loop a single
-    # iteration. The bounds registered here are this traced branch's: they clamp
-    # a compiled config to what the branch can use, and the composite widens the
-    # *search* range over the root branches it surveys (see `_widen_block_sizes`).
-    min_m_block_size = helion.next_power_of_2(num_tokens) if packed else 1
-    m_block_size = hl.register_block_size(min_m_block_size, num_tokens)
+    # One M tile covers a whole block (its extent is the root-tuned
+    # `align_block_size`), so only the N tile is a block-size tunable. The
+    # bound registered here is this traced branch's; the composite widens the
+    # *search* range over the root branches it surveys (see
+    # `_widen_block_sizes`).
     n_block_size = hl.register_block_size(min_n_block_size, adjusted_N)
 
     # Grid-dependency waits are inlined inside the tile loop instead of using
@@ -538,267 +510,218 @@ def moe_block_mm(
             )
         blk = tile_e.begin
         ntp = num_tokens_post_padded[0]
-
-        # One block per aligned block of `align_block_size` rows -- or, in the
-        # packed layout (`align_block_size == 0`), one block per local expert,
-        # whose row count comes from `block_offset`. Both the row extent and
-        # the expert id are block-level, so they are read once per program; the
-        # M loop walks the block's rows `m_block_size` at a time. Reading the
-        # extent first lets an expert with no routed slot exit before the loop.
-        if align_block_size == 0:
-            rows_in_block = block_offset[blk + 1] - block_offset[blk]
-        else:
-            rows_in_block = align_block_size
-
+        # A block covers `align_block_size` routed rows of one expert (real
+        # rows at the head, padding after), so a block is exactly one M tile:
+        # its lanes are a plain arange over the block -- no M loop and no M
+        # block size. The expert id is block-level, so it is read once per
+        # program, and the count gate lets blocks past the count exit early.
         if blk * align_block_size < ntp:  # noqa: SIM102 - traced scalars
-            if rows_in_block > 0:
-                if align_block_size == 0:  # noqa: SIM108 - both arms are traced
-                    e = blk
+            e = expert_ids[blk]
+            if e >= 0:
+                lanes = hl.arange(align_block_size)
+                rows = blk * align_block_size + lanes
+                if sorted_token_ids is None:
+                    # Dense layout: block b is routed slot b, derived
+                    # arithmetically -- no sorted-ids load, no padding.
+                    offs_token = rows
+                    token_mask = rows < routed
                 else:
-                    e = expert_ids[blk]
-                if e >= 0:
-                    for tile_m in hl.tile(rows_in_block, block_size=m_block_size):
-                        # The M tile may overshoot the rows it covers: the aligned
-                        # layout lets ``allow_overshoot`` pick m_block_size >
-                        # align_block_size, and a packed block's last tile is short.
-                        # Lanes past the block are the next block's rows, so they must
-                        # not be read, stored or atomically added here -- the implicit
-                        # tile-bound mask covers plain loads and stores, but not the
-                        # hand-masked atomic below.
-                        lane_mask = tile_m.index < rows_in_block
-                        if align_block_size:
-                            rows = blk * align_block_size + tile_m.index
-                            if sorted_token_ids is None:
-                                # Dense layout: block b is routed slot b, derived
-                                # arithmetically -- no sorted-ids load, no padding.
-                                offs_token = rows
-                                token_mask = lane_mask & (rows < routed)
-                            else:
-                                row_mask = lane_mask & (rows < max_padded)
-                                offs_token = hl.load(
-                                    sorted_token_ids, [rows], extra_mask=row_mask
-                                )
-                                token_mask = row_mask & (offs_token < routed)
-                        else:
-                            # Packed layout: the expert's rows are dense, so a row is
-                            # its offset plus the lane -- no sentinel, and every lane
-                            # below the count is an on-rank slot.
-                            rows = block_offset[blk] + tile_m.index
-                            offs_token = hl.load(
-                                sorted_token_ids, [rows], extra_mask=lane_mask
-                            )
-                            token_mask = lane_mask
+                    row_mask = rows < max_padded
+                    offs_token = hl.load(sorted_token_ids, [rows], extra_mask=row_mask)
+                    token_mask = row_mask & (offs_token < routed)
 
-                        # Whether the intermediate is expert-major (`permuted`)
-                        # resolves at trace time, so only the taken layout is traced.
-                        if permuted:
-                            # Lane i of the block is row `rows`: the packed layout's
-                            # rows are already the expert-major rows, the aligned
-                            # layout starts them at the block's packed base. The
-                            # gate_up reads the caller's token-order activations and
-                            # writes there; the down projection reads there and
-                            # lands on the routed slot's token-order row, so the
-                            # combine stays a contiguous moe_sum.
-                            if align_block_size == 0:
-                                permuted_rows = rows
-                            else:
-                                permuted_rows = block_base[blk] + tile_m.index
-                            aq_rows = (
-                                permuted_rows
-                                if apply_weights
-                                else offs_token // slots_per_row
-                            )
-                            store_rows = offs_token if apply_weights else permuted_rows
-                        else:
-                            # Routed slot offs_token reads activation row offs_token
-                            # // slots_per_row (the token's row for the per-token
-                            # gate_up layout; the identity for per-slot activations)
-                            # and writes output row offs_token.
-                            aq_rows = offs_token // slots_per_row
-                            store_rows = offs_token
+                # Whether the intermediate is expert-major (`permuted`)
+                # resolves at trace time, so only the taken layout is traced.
+                if permuted:
+                    # Lane i of the block is row `block_base[blk] + i`. The
+                    # gate_up reads the caller's token-order activations and
+                    # writes there; the down projection reads there and
+                    # lands on the routed slot's token-order row, so the
+                    # combine stays a contiguous moe_sum.
+                    permuted_rows = block_base[blk] + lanes
+                    aq_rows = (
+                        permuted_rows if apply_weights else offs_token // slots_per_row
+                    )
+                    store_rows = offs_token if apply_weights else permuted_rows
+                else:
+                    # Routed slot offs_token reads activation row offs_token
+                    # // slots_per_row (the token's row for the per-token
+                    # gate_up layout; the identity for per-slot activations)
+                    # and writes output row offs_token.
+                    aq_rows = offs_token // slots_per_row
+                    store_rows = offs_token
 
-                        if fuse_moe_sum:
-                            # The combine target is the token's row in the
-                            # [num_tokens, N] layer output.
-                            store_rows = offs_token // top_k
+                if fuse_moe_sum:
+                    # The combine target is the token's row in the
+                    # [num_tokens, N] layer output.
+                    store_rows = offs_token // top_k
 
-                        if apply_weights:
-                            # Masked load: padded lanes' sentinel index is never read.
-                            weight_blk = hl.load(
-                                topk_weights_flat, [offs_token], extra_mask=token_mask
-                            )
+                if apply_weights:
+                    # Masked load: padded lanes' sentinel index is never read.
+                    weight_blk = hl.load(
+                        topk_weights_flat, [offs_token], extra_mask=token_mask
+                    )
 
-                        acc = hl.zeros([tile_m, tile_n], torch.float32)
+                acc = hl.zeros([align_block_size, tile_n], torch.float32)
 
+                if fuse_act_quant:
+                    acc2 = hl.zeros([align_block_size, tile_n], torch.float32)
+
+                # Keep block_size = group_k for the K dimension so the
+                # block scale is constant across each inner tile.
+                for tile_k in hl.tile(outer_k.begin, outer_k.end, block_size=group_k):
+                    # Weight tiles never depend on the producing stage: issue
+                    # them before the down projection's in-loop wait.
+                    w_blk = w[e, tile_n, tile_k]
+                    gk_idx = tile_k.id
+                    w_scale_blk = w_scale[e, tile_n.index // group_n, gk_idx][None, :]
+                    if fuse_act_quant:
+                        # Up half, adjusted_N columns past the gate half. The
+                        # offset index is masked explicitly: a padded lane of
+                        # the last n tile (tile_n.index >= adjusted_N) would
+                        # otherwise read at or past N.
+                        w2_blk = hl.load(
+                            w,
+                            [
+                                e + hl.arange(1),
+                                tile_n.index + adjusted_N,
+                                tile_k,
+                            ],
+                            extra_mask=(tile_n.index + adjusted_N < N)[None, :, None],
+                        ).squeeze(0)
+                        # 1-D index and mask (e and gk_idx are scalars), then
+                        # the same [None, :] promotion as the gate half.
+                        w2_scale_blk = hl.load(
+                            w_scale,
+                            [
+                                e + hl.arange(1),
+                                (tile_n.index + adjusted_N) // group_n,
+                                gk_idx + hl.arange(1),
+                            ],
+                            extra_mask=(
+                                (tile_n.index + adjusted_N) // group_n < num_group_n
+                            )[None, :, None],
+                        ).squeeze(-1)
+                    if prefetch_weight:
+                        # Wait after the weight tile (and the routing reads
+                        # above) but before the activation, so the prefetch
+                        # overlaps the preceding stage's tail.
+                        hl.inline_triton(
+                            "tl.extra.cuda.gdc_wait()",
+                            args=(),
+                            output_like=None,
+                        )
+                    aq_blk = hl.load(
+                        aq, [aq_rows, tile_k], extra_mask=token_mask[:, None]
+                    )
+
+                    if swap_ab:
+                        acc_blk = (
+                            hl.dot(w_blk, aq_blk.t(), out_dtype=acc_dtype)
+                            .t()
+                            .to(torch.float32)
+                        )
                         if fuse_act_quant:
-                            acc2 = hl.zeros([tile_m, tile_n], torch.float32)
-
-                        # Keep block_size = group_k for the K dimension so the
-                        # block scale is constant across each inner tile.
-                        for tile_k in hl.tile(
-                            outer_k.begin, outer_k.end, block_size=group_k
-                        ):
-                            # Weight tiles never depend on the producing stage: issue
-                            # them before the down projection's in-loop wait.
-                            w_blk = w[e, tile_n, tile_k]
-                            gk_idx = tile_k.id
-                            w_scale_blk = w_scale[e, tile_n.index // group_n, gk_idx][
-                                None, :
-                            ]
-                            if fuse_act_quant:
-                                # Up half, adjusted_N columns past the gate half. The
-                                # offset index is masked explicitly: a padded lane of
-                                # the last n tile (tile_n.index >= adjusted_N) would
-                                # otherwise read at or past N.
-                                w2_blk = hl.load(
-                                    w,
-                                    [
-                                        e + hl.arange(1),
-                                        tile_n.index + adjusted_N,
-                                        tile_k,
-                                    ],
-                                    extra_mask=(tile_n.index + adjusted_N < N)[
-                                        None, :, None
-                                    ],
-                                ).squeeze(0)
-                                # 1-D index and mask (e and gk_idx are scalars), then
-                                # the same [None, :] promotion as the gate half.
-                                w2_scale_blk = hl.load(
-                                    w_scale,
-                                    [
-                                        e + hl.arange(1),
-                                        (tile_n.index + adjusted_N) // group_n,
-                                        gk_idx + hl.arange(1),
-                                    ],
-                                    extra_mask=(
-                                        (tile_n.index + adjusted_N) // group_n
-                                        < num_group_n
-                                    )[None, :, None],
-                                ).squeeze(-1)
-                            if prefetch_weight:
-                                # Wait after the weight tile (and the routing reads
-                                # above) but before the activation, so the prefetch
-                                # overlaps the preceding stage's tail.
-                                hl.inline_triton(
-                                    "tl.extra.cuda.gdc_wait()",
-                                    args=(),
-                                    output_like=None,
-                                )
-                            aq_blk = hl.load(
-                                aq, [aq_rows, tile_k], extra_mask=token_mask[:, None]
+                            acc2_blk = (
+                                hl.dot(w2_blk, aq_blk.t(), out_dtype=acc_dtype)
+                                .t()
+                                .to(torch.float32)
                             )
-
-                            if swap_ab:
-                                acc_blk = (
-                                    hl.dot(w_blk, aq_blk.t(), out_dtype=acc_dtype)
-                                    .t()
-                                    .to(torch.float32)
-                                )
-                                if fuse_act_quant:
-                                    acc2_blk = (
-                                        hl.dot(w2_blk, aq_blk.t(), out_dtype=acc_dtype)
-                                        .t()
-                                        .to(torch.float32)
-                                    )
-                            else:
-                                acc_blk = hl.dot(
-                                    aq_blk, w_blk.t(), out_dtype=acc_dtype
-                                ).to(torch.float32)
-                                if fuse_act_quant:
-                                    acc2_blk = hl.dot(
-                                        aq_blk, w2_blk.t(), out_dtype=acc_dtype
-                                    ).to(torch.float32)
-
-                            aq_scale_blk = hl.load(
-                                aq_scale,
-                                [aq_rows, gk_idx + hl.arange(1)],
-                                extra_mask=token_mask[:, None],
-                            )
-
-                            acc = acc + (aq_scale_blk * w_scale_blk) * acc_blk
-                            if fuse_act_quant:
-                                acc2 = acc2 + (aq_scale_blk * w2_scale_blk) * acc2_blk
-
+                    else:
+                        acc_blk = hl.dot(aq_blk, w_blk.t(), out_dtype=acc_dtype).to(
+                            torch.float32
+                        )
                         if fuse_act_quant:
-                            # silu(gate) * up, then per-128-group fp8 quantization --
-                            # the epilogue form of ops.silu_and_mul_per_block_quant
-                            # (scale = amax / 448 clamped, q = act / scale, RN cast).
-                            # act is [tile_m, n_block_size] with n_block_size a power
-                            # of two >= 128, so the grouped reshape yields one 128-wide
-                            # group per (row, group) pair and the reduction keeps that
-                            # [tile_m, groups] shape.
-                            if clamp_limit is None:
-                                act = acc * torch.sigmoid(acc) * acc2
-                            else:
-                                # MoEActivation.SILU with a swiglu_limit, as
-                                # swiglu_limit_func applies it: the gate is clamped from
-                                # above only, the up half symmetrically, and both before
-                                # the nonlinearity so the group scale quantizes the
-                                # clamped activation.
-                                gate = torch.clamp_max(acc, clamp_limit)
-                                act = (
-                                    gate
-                                    * torch.sigmoid(gate)
-                                    * torch.clamp(acc2, -clamp_limit, clamp_limit)
-                                )
-                            num_group_tile = n_block_size // 128
-                            act_grouped = act.reshape(m_block_size, num_group_tile, 128)
-                            s = torch.amax(torch.abs(act_grouped), dim=-1).to(
-                                torch.float32
-                            )
-                            s = (s * (1.0 / qtype_max)).clamp(min=min_scaling_factor)
-                            q = (act_grouped / s[:, :, None]).clamp(
-                                qtype_min, qtype_max
-                            )
-                            acc = q.reshape(act.shape)
-                            group_idx = tile_n.begin // 128 + hl.arange(num_group_tile)
-                            hl.store(
-                                output_scale,
-                                [store_rows, group_idx],
-                                s,
-                                extra_mask=token_mask[:, None]
-                                & (group_idx < (adjusted_N // 128))[None, :],
-                            )
+                            acc2_blk = hl.dot(
+                                aq_blk, w2_blk.t(), out_dtype=acc_dtype
+                            ).to(torch.float32)
 
-                        # Routed weight per output row (Triton's
-                        # mul_routed_weight), indexed by the routed slot (aq_rows
-                        # would be wrong in the permuted layout, where it holds
-                        # permuted rows). Split-K partials are disjoint K-slices
-                        # of the same output row, so weighting each partial
-                        # equals weighting the total: sum_k(w * P_k) == w * P.
-                        if apply_weights:
-                            acc = acc * weight_blk[:, None]
+                    aq_scale_blk = hl.load(
+                        aq_scale,
+                        [aq_rows, gk_idx + hl.arange(1)],
+                        extra_mask=token_mask[:, None],
+                    )
 
-                        if split_k == 1 and not fuse_moe_sum:
-                            hl.store(
-                                output,
-                                [store_rows, tile_n],
-                                acc.to(out_dtype),
-                                extra_mask=token_mask[:, None],
-                            )
-                        else:
-                            # Atomic accumulate: split-K partials are disjoint K-slices
-                            # of the same output row, and the folded top_k combine
-                            # (fuse_moe_sum) lands several rows on one token, so both
-                            # need read-modify-write (the output was pre-zeroed above).
-                            # Masked lanes must not be issued at all: their index is the
-                            # padding sentinel, which is one row past the output, and
-                            # redirecting them to a valid row (the previous
-                            # ``torch.where(..., 0)``) serializes every padded lane of
-                            # every block on one address. ``hl.atomic_add`` has no mask
-                            # parameter, so emit the Triton atomic directly -- it masks
-                            # the address, not just the value.
-                            hl.inline_triton(
-                                _MASKED_ATOMIC_ADD,
-                                args={
-                                    "p": output,
-                                    "r": store_rows * N,  # element row offset
-                                    "n": tile_n.index,
-                                    "v": acc.to(out_dtype),
-                                    "m": token_mask[:, None],
-                                },
-                                output_like=None,
-                            )
+                    acc = acc + (aq_scale_blk * w_scale_blk) * acc_blk
+                    if fuse_act_quant:
+                        acc2 = acc2 + (aq_scale_blk * w2_scale_blk) * acc2_blk
+
+                if fuse_act_quant:
+                    # silu(gate) * up, then per-128-group fp8 quantization --
+                    # the epilogue form of ops.silu_and_mul_per_block_quant
+                    # (scale = amax / 448 clamped, q = act / scale, RN cast).
+                    # act is [align_block_size, n_block_size] with n_block_size a power
+                    # of two >= 128, so the grouped reshape yields one 128-wide
+                    # group per (row, group) pair and the reduction keeps that
+                    # [align_block_size, groups] shape.
+                    if clamp_limit is None:
+                        act = acc * torch.sigmoid(acc) * acc2
+                    else:
+                        # MoEActivation.SILU with a swiglu_limit, as
+                        # swiglu_limit_func applies it: the gate is clamped from
+                        # above only, the up half symmetrically, and both before
+                        # the nonlinearity so the group scale quantizes the
+                        # clamped activation.
+                        gate = torch.clamp_max(acc, clamp_limit)
+                        act = (
+                            gate
+                            * torch.sigmoid(gate)
+                            * torch.clamp(acc2, -clamp_limit, clamp_limit)
+                        )
+                    num_group_tile = n_block_size // 128
+                    act_grouped = act.reshape(align_block_size, num_group_tile, 128)
+                    s = torch.amax(torch.abs(act_grouped), dim=-1).to(torch.float32)
+                    s = (s * (1.0 / qtype_max)).clamp(min=min_scaling_factor)
+                    q = (act_grouped / s[:, :, None]).clamp(qtype_min, qtype_max)
+                    acc = q.reshape(act.shape)
+                    group_idx = tile_n.begin // 128 + hl.arange(num_group_tile)
+                    hl.store(
+                        output_scale,
+                        [store_rows, group_idx],
+                        s,
+                        extra_mask=token_mask[:, None]
+                        & (group_idx < (adjusted_N // 128))[None, :],
+                    )
+
+                # Routed weight per output row (Triton's
+                # mul_routed_weight), indexed by the routed slot (aq_rows
+                # would be wrong in the permuted layout, where it holds
+                # permuted rows). Split-K partials are disjoint K-slices
+                # of the same output row, so weighting each partial
+                # equals weighting the total: sum_k(w * P_k) == w * P.
+                if apply_weights:
+                    acc = acc * weight_blk[:, None]
+
+                if split_k == 1 and not fuse_moe_sum:
+                    hl.store(
+                        output,
+                        [store_rows, tile_n],
+                        acc.to(out_dtype),
+                        extra_mask=token_mask[:, None],
+                    )
+                else:
+                    # Atomic accumulate: split-K partials are disjoint K-slices
+                    # of the same output row, and the folded top_k combine
+                    # (fuse_moe_sum) lands several rows on one token, so both
+                    # need read-modify-write (the output was pre-zeroed above).
+                    # Masked lanes must not be issued at all: their index is the
+                    # padding sentinel, which is one row past the output, and
+                    # redirecting them to a valid row (the previous
+                    # ``torch.where(..., 0)``) serializes every padded lane of
+                    # every block on one address. ``hl.atomic_add`` has no mask
+                    # parameter, so emit the Triton atomic directly -- it masks
+                    # the address, not just the value.
+                    hl.inline_triton(
+                        _MASKED_ATOMIC_ADD,
+                        args={
+                            "p": output,
+                            "r": store_rows * N,  # element row offset
+                            "n": tile_n.index,
+                            "v": acc.to(out_dtype),
+                            "m": token_mask[:, None],
+                        },
+                        output_like=None,
+                    )
 
     # Exit release: the next kernel may be scheduled as this grid's warps
     # finish. PDL ops must be bare top-level statements, and this kernel serves
@@ -1465,32 +1388,16 @@ def mega_moe_block_mm(
     swap_ab_1 = run.tunable("swap_ab_1", BooleanFragment())
     swap_ab_2 = run.tunable("swap_ab_2", BooleanFragment())
 
-    # 0 selects the packed layout: one block per local expert, no padding (the
-    # GEMM's grid is then exactly the experts and its M loop walks each expert's
-    # routed rows). 0 is not a power of two, so the choices are explicit.
-    # Under EP it is also the default: the aligned layout's grid is sized from
-    # every *dispatched* slot, so only 1/EP of its blocks are ever live (the
-    # packed grid is per local expert instead). Without EP the default stays the
-    # small-batch alignment the heuristic picked before.
+    # The alignment is the routed rows of one aligned block, i.e. one M tile's
+    # extent; its default is the small-batch formula (a block per expert
+    # segment), and the search covers every power of two up to the batch.
     _align_hi = helion.next_power_of_2(num_tokens)
-    _align_default = (
-        0
-        if global_num_experts > w1.shape[0]
-        else min(helion.next_power_of_2(routed // global_num_experts) * 2, _align_hi)
+    _align_default = min(
+        helion.next_power_of_2(routed // global_num_experts) * 2, _align_hi
     )
-    _align_choices = [
-        0,
-        *(
-            value
-            for value in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
-            if value <= _align_hi
-        ),
-    ]
     align_block_size = run.tunable(
         "align_block_size",
-        EnumFragment(
-            (_align_default, *(v for v in _align_choices if v != _align_default))
-        ),
+        PowerOfTwoFragment(1, _align_hi, default_val=_align_default),
     )
 
     # Fold the top_k combine into GEMM2's store: each weighted routed row
@@ -1573,10 +1480,9 @@ def mega_moe_block_mm(
             (num_tokens, hidden_states.shape[1] // GROUP_K),
         )
     # Layout outputs, set by the branch that produces them: the aligned layout
-    # may carry a per-block packed base (`permuted`), the packed layout always
-    # carries the per-expert row offsets, and the dense layout carries neither.
+    # may carry a per-block packed base (`permuted`), the dense layout carries
+    # neither.
     block_base = None
-    block_offset = None
     num_valid = None
     device = hidden_states.device
     # Routing scratch, allocated up front so it lives to the end of the call.
@@ -1615,24 +1521,13 @@ def mega_moe_block_mm(
         )
         sorted_token_ids = torch.empty(max_padded, dtype=torch.int32, device=device)
         num_tokens_post_pad = torch.empty(1, dtype=torch.int32, device=device)
-        if align_block_size == 0:
-            # Packed: one block per local expert -- the block index is the
-            # expert, so there is no expert_ids -- and `block_offset` gives each
-            # expert's rows (`[e+1] - [e]`) and, when permuted, their base row.
-            expert_ids = None
-            block_offset = torch.empty(
-                w1.shape[0] + 1, dtype=torch.int32, device=device
-            )
-        else:
-            expert_ids = torch.empty(num_blocks, dtype=torch.int32, device=device)
-            block_offset = None
-            # The permuted intermediate needs the packed base row of every
-            # block; leaving it unset skips that store (and its prefix scan).
-            if permuted:
-                # One packed base row per aligned block; a block's lanes are
-                # consecutive rows from there (see `moe_block_mm`).
-                block_base = torch.empty(num_blocks, dtype=torch.int32, device=device)
-        if permuted or align_block_size == 0:
+        expert_ids = torch.empty(num_blocks, dtype=torch.int32, device=device)
+        # The permuted intermediate needs the packed base row of every block;
+        # leaving it unset skips that store (and its prefix scan).
+        if permuted:
+            # One packed base row per aligned block; a block's lanes are
+            # consecutive rows from there (see `moe_block_mm`).
+            block_base = torch.empty(num_blocks, dtype=torch.int32, device=device)
             num_valid = torch.empty(1, dtype=torch.int32, device=device)
         run(
             _MOE_ROUTE_CHILD,
@@ -1646,7 +1541,6 @@ def mega_moe_block_mm(
             global_num_experts,
             w1.shape[0],  # local experts: moe_route keys its config on EP
             block_base,
-            block_offset,
             num_tokens_post_pad,
             num_valid,
             # Routing's census scratch, owned here so it outlives the launch:
@@ -1717,7 +1611,6 @@ def mega_moe_block_mm(
             clamp_limit,
             hq_scale,
             swap_ab_1,
-            block_offset,
             permuted,
             internal_quant,  # prefetch_weight: the input quant precedes this site
         )
@@ -1746,7 +1639,6 @@ def mega_moe_block_mm(
             None,  # clamp_limit: applied before quantizing, not in the GEMM
             None,  # output_scale: no fused epilogue
             swap_ab_1,
-            block_offset,
             permuted,
             internal_quant,  # prefetch_weight: the input quant precedes this site
         )
@@ -1811,7 +1703,6 @@ def mega_moe_block_mm(
         None,  # clamp_limit: the down projection has no act epilogue
         None,  # output_scale
         swap_ab_2,
-        block_offset,
         permuted,
         True,  # prefetch_weight: the down projection always issues its tile first
     )
