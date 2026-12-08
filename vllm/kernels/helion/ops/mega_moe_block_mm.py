@@ -562,46 +562,49 @@ def moe_block_mm(
                         topk_weights_flat, [offs_token], extra_mask=token_mask
                     )
 
-                acc = hl.zeros([align_block_size, tile_n], torch.float32)
-
+                # Fused silu+quant reads both halves of gate_up, so its tile
+                # spans them: one dot per K step, split in the epilogue.
+                acc_gu = hl.zeros(
+                    [align_block_size, 2 * n_block_size if fuse_act_quant else tile_n],
+                    torch.float32,
+                )
                 if fuse_act_quant:
-                    acc2 = hl.zeros([align_block_size, tile_n], torch.float32)
+                    # The up half's columns sit `adjusted_N` past the gate
+                    # half's, so one index vector covers both.
+                    w_cols = (
+                        tile_n.index[None, :] + (hl.arange(2) * adjusted_N)[:, None]
+                    ).reshape(-1)
 
                 # Keep block_size = group_k for the K dimension so the
                 # block scale is constant across each inner tile.
                 for tile_k in hl.tile(outer_k.begin, outer_k.end, block_size=group_k):
+                    gk_idx = tile_k.id
                     # Weight tiles never depend on the producing stage: issue
                     # them before the down projection's in-loop wait.
-                    w_blk = w[e, tile_n, tile_k]
-                    gk_idx = tile_k.id
-                    w_scale_blk = w_scale[e, tile_n.index // group_n, gk_idx][None, :]
                     if fuse_act_quant:
-                        # Up half, adjusted_N columns past the gate half. The
-                        # offset index is masked explicitly: a padded lane of
-                        # the last n tile (tile_n.index >= adjusted_N) would
-                        # otherwise read at or past N.
-                        w2_blk = hl.load(
+                        # Explicitly indexed over both halves; a padded lane of
+                        # the last n tile (>= adjusted_N, or past N off the up
+                        # half) is masked. `e` and `gk_idx` are scalars, so the
+                        # 1-wide index vectors keep the promotion to 2-D.
+                        w_blk = hl.load(
                             w,
-                            [
-                                e + hl.arange(1),
-                                tile_n.index + adjusted_N,
-                                tile_k,
-                            ],
-                            extra_mask=(tile_n.index + adjusted_N < N)[None, :, None],
+                            [e + hl.arange(1), w_cols, tile_k],
+                            extra_mask=(w_cols < N)[None, :, None],
                         ).squeeze(0)
-                        # 1-D index and mask (e and gk_idx are scalars), then
-                        # the same [None, :] promotion as the gate half.
-                        w2_scale_blk = hl.load(
+                        w_scale_blk = hl.load(
                             w_scale,
                             [
                                 e + hl.arange(1),
-                                (tile_n.index + adjusted_N) // group_n,
+                                w_cols // group_n,
                                 gk_idx + hl.arange(1),
                             ],
-                            extra_mask=(
-                                (tile_n.index + adjusted_N) // group_n < num_group_n
-                            )[None, :, None],
+                            extra_mask=(w_cols // group_n < num_group_n)[None, :, None],
                         ).squeeze(-1)
+                    else:
+                        w_blk = w[e, tile_n, tile_k]
+                        w_scale_blk = w_scale[e, tile_n.index // group_n, gk_idx][
+                            None, :
+                        ]
                     if prefetch_weight:
                         # Wait after the weight tile (and the routing reads
                         # above) but before the activation, so the prefetch
@@ -621,20 +624,10 @@ def moe_block_mm(
                             .t()
                             .to(torch.float32)
                         )
-                        if fuse_act_quant:
-                            acc2_blk = (
-                                hl.dot(w2_blk, aq_blk.t(), out_dtype=acc_dtype)
-                                .t()
-                                .to(torch.float32)
-                            )
                     else:
                         acc_blk = hl.dot(aq_blk, w_blk.t(), out_dtype=acc_dtype).to(
                             torch.float32
                         )
-                        if fuse_act_quant:
-                            acc2_blk = hl.dot(
-                                aq_blk, w2_blk.t(), out_dtype=acc_dtype
-                            ).to(torch.float32)
 
                     aq_scale_blk = hl.load(
                         aq_scale,
@@ -642,9 +635,7 @@ def moe_block_mm(
                         extra_mask=token_mask[:, None],
                     )
 
-                    acc = acc + (aq_scale_blk * w_scale_blk) * acc_blk
-                    if fuse_act_quant:
-                        acc2 = acc2 + (aq_scale_blk * w2_scale_blk) * acc2_blk
+                    acc_gu = acc_gu + (aq_scale_blk * w_scale_blk) * acc_blk
 
                 if fuse_act_quant:
                     # silu(gate) * up, then per-128-group fp8 quantization --
@@ -654,19 +645,26 @@ def moe_block_mm(
                     # of two >= 128, so the grouped reshape yields one 128-wide
                     # group per (row, group) pair and the reduction keeps that
                     # [align_block_size, groups] shape.
+                    # The two halves are contiguous along the last axis; the
+                    # split removes the size-two axis after permuting it last.
+                    gate, up = hl.split(
+                        acc_gu.reshape(align_block_size, 2, n_block_size).permute(
+                            0, 2, 1
+                        )
+                    )
                     if clamp_limit is None:
-                        act = acc * torch.sigmoid(acc) * acc2
+                        act = gate * torch.sigmoid(gate) * up
                     else:
                         # MoEActivation.SILU with a swiglu_limit, as
                         # swiglu_limit_func applies it: the gate is clamped from
                         # above only, the up half symmetrically, and both before
                         # the nonlinearity so the group scale quantizes the
                         # clamped activation.
-                        gate = torch.clamp_max(acc, clamp_limit)
+                        gate = torch.clamp_max(gate, clamp_limit)
                         act = (
                             gate
                             * torch.sigmoid(gate)
-                            * torch.clamp(acc2, -clamp_limit, clamp_limit)
+                            * torch.clamp(up, -clamp_limit, clamp_limit)
                         )
                     num_group_tile = n_block_size // 128
                     act_grouped = act.reshape(align_block_size, num_group_tile, 128)
@@ -682,6 +680,8 @@ def moe_block_mm(
                         extra_mask=token_mask[:, None]
                         & (group_idx < (adjusted_N // 128))[None, :],
                     )
+                else:
+                    acc = acc_gu
 
                 # Routed weight per output row (Triton's
                 # mul_routed_weight), indexed by the routed slot (aq_rows
