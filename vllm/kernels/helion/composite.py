@@ -659,9 +659,14 @@ def _stage_seeds(
     seed_configs: Sequence[helion.Config] | None,
     winner: helion.Config | None,
 ) -> helion.Config | list[helion.Config] | None:
-    """A stage's seed configs: the caller's seeds and the previous winner."""
+    """A stage's seed configs: the previous winner, then the caller's seeds.
+
+    The winner goes first so a population capped at fewer configs than the seed
+    set (helion's `from_random` fills to `initial_population` in this order)
+    keeps the best-known config and drops the tail of the file's instead.
+    """
     seeds: list[helion.Config] = []
-    for config in (*(seed_configs or ()), *([winner] if winner is not None else [])):
+    for config in (*([winner] if winner is not None else []), *(seed_configs or ())):
         if config not in seeds:
             seeds.append(config)
     if not seeds:
