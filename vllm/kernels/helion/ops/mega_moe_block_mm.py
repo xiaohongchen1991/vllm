@@ -255,13 +255,14 @@ def _align_sizes(
 ) -> tuple[int, int]:
     """Worst-case layout sizes for the compact routing.
 
-    Only local experts can receive slots -- off-rank slots get no block -- so
-    the aligned layout pads at most `min(local_num_experts, numel)` experts to
-    `align_block_size` rows: `numel * align_block_size` while there are
-    fewer slots than local experts, and `numel + local_num_experts *
-    (align_block_size - 1)` after that.
+    Only local experts can receive slots -- off-rank slots get no block -- and a
+    token routes to at most `min(top_k, local_num_experts)` of them, so this
+    rank receives at most `numel` such slots. The aligned layout pads at most
+    `min(local_num_experts, numel)` of its experts to `align_block_size` rows:
+    `numel * align_block_size` while there are fewer slots than local experts,
+    and `numel + local_num_experts * (align_block_size - 1)` after that.
     """
-    numel = num_tokens * top_k
+    numel = num_tokens * min(top_k, local_num_experts)
     if numel < local_num_experts:
         max_padded = numel * align_block_size
     else:
