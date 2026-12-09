@@ -829,10 +829,36 @@ def _local_rank_for(topk_ids: torch.Tensor, num_local_experts: int) -> int:
         return int(slots_per_rank.argmax())
 
 
+def _expert_map_for(
+    topk_ids: torch.Tensor, num_experts: int, num_local_experts: int
+) -> torch.Tensor | None:
+    """The dispatch map of the rank this draw loads most heavily.
+
+    None when every expert is local. The local shard is contiguous and
+    reindexed from 0, every other expert -1, as a TP+EP rank receives it. Only
+    the map's length and shard size reach the traced kernel, so a map chosen for
+    tuning costs nothing at runtime -- where the real dispatch map is used.
+    """
+    if num_local_experts == num_experts:
+        return None
+    rank = _local_rank_for(topk_ids, num_local_experts)
+    expert_map = torch.full(
+        (num_experts,), -1, dtype=torch.int32, device=topk_ids.device
+    )
+    expert_map[rank * num_local_experts : (rank + 1) * num_local_experts] = (
+        torch.arange(num_local_experts, dtype=torch.int32, device=topk_ids.device)
+    )
+    return expert_map
+
+
 def _replace_routing(
     args: tuple[Any, ...], topk_weights: torch.Tensor, topk_ids: torch.Tensor
 ) -> tuple[Any, ...]:
-    """Reuse a case's tensors with a different routing draw (multi-input)."""
+    """Reuse a case's tensors with a different routing draw (multi-input).
+
+    The modelled rank follows the new draw -- its busiest rank, like the base
+    input -- so a draw is never scored on a rank that this draw leaves empty.
+    """
     (
         output,
         hidden_states,
@@ -849,6 +875,8 @@ def _replace_routing(
         workspace2,
         clamp_limit,
     ) = args
+    # The modelled rank follows the new draw: E is the map's length (or, with
+    # every expert local, the shard's own width).
     return (
         output,
         hidden_states,
@@ -859,7 +887,11 @@ def _replace_routing(
         a1q_scale,
         topk_weights,
         topk_ids,
-        expert_map,
+        _expert_map_for(
+            topk_ids,
+            expert_map.numel() if expert_map is not None else w1.shape[0],
+            w1.shape[0],
+        ),
         global_num_experts,
         workspace13,
         workspace2,
@@ -943,14 +975,7 @@ def _generate_input(
     # experts (reindexed from 0), every other expert is -1. Off-rank slots never
     # get blocks, so GEMM2 zero-fills their output rows -- the rank's partial
     # sum.
-    if ep_size == 1:
-        expert_map = None
-    else:
-        local_rank = _local_rank_for(topk_ids, num_local_experts)
-        expert_map = torch.full((E,), -1, dtype=torch.int32, device="cuda")
-        expert_map[
-            local_rank * num_local_experts : (local_rank + 1) * num_local_experts
-        ] = torch.arange(num_local_experts, dtype=torch.int32, device="cuda")
+    expert_map = _expert_map_for(topk_ids, E, num_local_experts)
     global_num_experts = E
 
     # Scratch workspaces shared by the Helion kernel and the custom baselines

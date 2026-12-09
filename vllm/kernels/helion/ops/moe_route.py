@@ -119,6 +119,23 @@ def _simulate_topk_ids(num_tokens: int, E: int, top_k: int) -> torch.Tensor:
         return gating.topk(top_k, dim=-1).indices.to(torch.int32)
 
 
+def _local_rank_for(topk_ids: torch.Tensor, num_local_experts: int) -> int:
+    """The expert-parallel rank this draw loads most heavily.
+
+    A step ends when its busiest rank finishes, and at small batches most ranks
+    get no slot at all -- a no-op rank's timing says nothing about any config.
+    `topk_ids` comes from `_simulate_topk_ids`' fake-mode escape, so this runs
+    under the same escape.
+    """
+    from torch._subclasses.fake_tensor import unset_fake_temporarily
+
+    with unset_fake_temporarily():
+        slots_per_rank = torch.bincount(
+            topk_ids.flatten().to(torch.int64) // num_local_experts
+        )
+        return int(slots_per_rank.argmax())
+
+
 def _m_block_size_candidates(num_tokens: int, top_k: int, E: int) -> list[int]:
     """The `m_block_size` values a case is tuned across.
 
@@ -167,15 +184,17 @@ def _generate_input(
     num_tokens_post_padded = torch.empty(1, dtype=torch.int32, device="cuda")
     num_valid = torch.empty(1, dtype=torch.int32, device="cuda")
 
-    # A TP+EP rank's view (linear placement, this rank first): on-rank experts
-    # reindexed from 0, off-rank -1, as the mega's permuted branch passes it.
+    # A TP+EP rank's view (linear placement): the shard this draw loads most
+    # heavily, reindexed from 0, every other expert -1 -- the mega's critical
+    # rank, so the tuned config is fitted to the work a step actually waits on.
     if ep_size == 1:
         expert_map = None
     else:
+        local_rank = _local_rank_for(topk_ids, num_local_experts)
         expert_map = torch.full((E,), -1, dtype=torch.int32, device="cuda")
-        expert_map[:num_local_experts] = torch.arange(
-            num_local_experts, dtype=torch.int32, device="cuda"
-        )
+        expert_map[
+            local_rank * num_local_experts : (local_rank + 1) * num_local_experts
+        ] = torch.arange(num_local_experts, dtype=torch.int32, device="cuda")
 
     return (
         topk_ids,
