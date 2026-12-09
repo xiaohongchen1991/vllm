@@ -90,11 +90,17 @@ _MASKED_ATOMIC_ADD = "tl.atomic_add({p} + {i}, 1, mask={m}, sem='relaxed')"
 
 
 def _align_sizes(
-    num_tokens: int, top_k: int, E: int, m_block_size: int
+    num_tokens: int, top_k: int, num_local_experts: int, m_block_size: int
 ) -> tuple[int, int]:
-    numel = num_tokens * top_k
-    max_padded = numel + E * (m_block_size - 1)
-    if numel < E:
+    """Worst-case layout sizes, matching the mega's own allocation.
+
+    A token routes to at most `min(top_k, num_local_experts)` of this rank's
+    experts, and only local experts get blocks, so the padded layout pads at
+    most `min(num_local_experts, numel)` experts by `m_block_size - 1` rows.
+    """
+    numel = num_tokens * min(top_k, num_local_experts)
+    max_padded = numel + num_local_experts * (m_block_size - 1)
+    if numel < num_local_experts:
         max_padded = min(numel * m_block_size, max_padded)
     num_blocks = (max_padded + m_block_size - 1) // m_block_size
     return max_padded, num_blocks
@@ -145,7 +151,9 @@ def _generate_input(
     if m_block_size is None:
         m_block_size = max(2, helion.next_power_of_2(num_tokens * top_k // E))
 
-    max_padded, num_blocks = _align_sizes(num_tokens, top_k, E, m_block_size)
+    max_padded, num_blocks = _align_sizes(
+        num_tokens, top_k, num_local_experts, m_block_size
+    )
 
     topk_ids = _simulate_topk_ids(num_tokens, E, top_k)
     sorted_token_ids = torch.empty(max_padded, dtype=torch.int32, device="cuda")
