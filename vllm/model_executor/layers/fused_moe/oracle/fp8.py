@@ -80,6 +80,7 @@ class Fp8MoeBackend(Enum):
     # MXFP8 MoE via FlashInfer CuteDSL masked grouped GEMMs on the batched
     # activation format (e.g. DeepEP low-latency) on SM100/SM103.
     FLASHINFER_CUTEDSL_BATCHED = "FLASHINFER_CUTEDSL_BATCHED"
+    HELION = "HELION"
 
 
 def _get_priority_backends(
@@ -217,6 +218,13 @@ def backend_to_kernel_cls(
 
         return [TritonExperts]
 
+    elif backend == Fp8MoeBackend.HELION:
+        from vllm.model_executor.layers.fused_moe.experts.helion_moe import (
+            HelionFp8BlockExperts,
+        )
+
+        return [HelionFp8BlockExperts]
+
     elif backend == Fp8MoeBackend.BATCHED_TRITON:
         from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
             BatchedTritonExperts,
@@ -295,6 +303,7 @@ def _resolve_fp8_backend(
         "triton": Fp8MoeBackend.TRITON,
         "deep_gemm": Fp8MoeBackend.DEEPGEMM,
         "cutlass": Fp8MoeBackend.VLLM_CUTLASS,
+        "helion": Fp8MoeBackend.HELION,
         "flashinfer_trtllm": Fp8MoeBackend.FLASHINFER_TRTLLM,
         "flashinfer_cutlass": Fp8MoeBackend.FLASHINFER_CUTLASS,
         "flashinfer_moe_ep_cutedsl": Fp8MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
