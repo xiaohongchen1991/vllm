@@ -80,6 +80,7 @@ class Fp8MoeBackend(Enum):
     TRITON_MXFP8 = "TRITON_MXFP8"
     # MXFP8 MoE via AITER (FlyDSL two-stage grouped GEMM) on gfx950.
     AITER_MXFP8 = "AITER_MXFP8"
+    HELION = "HELION"
 
 
 def _get_priority_backends(
@@ -210,6 +211,13 @@ def backend_to_kernel_cls(
 
         return [TritonExperts]
 
+    elif backend == Fp8MoeBackend.HELION:
+        from vllm.model_executor.layers.fused_moe.experts.helion_moe import (
+            HelionFp8BlockExperts,
+        )
+
+        return [HelionFp8BlockExperts]
+
     elif backend == Fp8MoeBackend.BATCHED_TRITON:
         from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
             BatchedTritonExperts,
@@ -280,6 +288,7 @@ def map_fp8_backend(runner_backend: MoEBackend) -> Fp8MoeBackend:
         "triton": Fp8MoeBackend.TRITON,
         "deep_gemm": Fp8MoeBackend.DEEPGEMM,
         "cutlass": Fp8MoeBackend.VLLM_CUTLASS,
+        "helion": Fp8MoeBackend.HELION,
         "flashinfer_trtllm": Fp8MoeBackend.FLASHINFER_TRTLLM,
         "flashinfer_cutlass": Fp8MoeBackend.FLASHINFER_CUTLASS,
         "marlin": Fp8MoeBackend.MARLIN,

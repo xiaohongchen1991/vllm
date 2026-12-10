@@ -136,6 +136,7 @@ MoEBackend = Literal[
     "marlin",
     "humming",
     "triton_unfused",
+    "helion",
     "aiter",
     "aiter_mega_moe",
     "aiter_triton_mxfp4_bf16",
@@ -342,6 +343,7 @@ class KernelConfig:
     - "marlin": Use Marlin kernels (weight-only quantization)
     - "humming": Use Humming Mixed Precision kernels
     - "triton_unfused": Use Triton unfused MoE kernels
+    - "helion": Use the Helion MoE kernels
     - "aiter": Use AMD AITer kernels (ROCm only)
     - "aiter_mega_moe": Use the AITER MegaMoE fused dispatch/GEMM/combine
       kernel (ROCm gfx950, requires DP+EP with a MoRI all2all backend;
