@@ -1048,6 +1048,7 @@ def generate_inputs() -> dict[CaseKey, CaseInputs]:
         # (128, 8, 4, (4096, 3072), None),  # Qwen3-235B-A22B
         (256, 8, 8, (6144, 4096), None),  # GLM-5.3
         # (256, 8, 1, (6144, 512), None),  # GLM-5.3
+        # (256, 8, 1, (2048, 1024), None),  # Qwen4-35B-A3B
         # (288, 8, 8, (4096, 4096), 10.0),  # GLM-5.3-Flash
     ]
 
