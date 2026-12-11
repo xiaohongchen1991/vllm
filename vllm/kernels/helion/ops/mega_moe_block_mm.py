@@ -1102,9 +1102,20 @@ _pick_cache: dict[tuple[int, int, int, int, int, int, str], CaseKey | None] = {}
 def pick_config(args: tuple[Any, ...], config_keys: list[CaseKey]) -> CaseKey | None:
     """Pick the best pre-tuned joint config for the given input shape.
 
-    Configs are matched within the runtime input dtype and `top_k`. E
-    (global experts), EP, K/N are picked by closest match. `num_tokens` is
-    bucketed to the smallest tuned value >= runtime.
+    Candidates share the runtime input dtype and EP: EP decides the traced body
+    of the routing child (its `expert_map` gather is trace-time conditional, so
+    a section from another EP bucket would mis-adapt its per-op lists). Among
+    those, the ranking is total, so exactly one key is returned:
+
+    1. an exact key match (same E, EP, K, N, top_k and num_tokens);
+    2. routed slots per local expert, `num_tokens * top_k * EP / E`, as a
+       log-ratio distance -- the routing child's work is set by this regime,
+       and the ratio folds in `E`, `EP`, `top_k` and `num_tokens` (nt=1024 at
+       EP=1, E=256, topk=8 is the same regime as nt=128 at EP=8);
+    3. the local expert count, then N, then K -- what sizes the projections;
+    4. the batch size bucketed to the smallest tuned value >= runtime, then the
+       nearest `num_tokens`, then the nearest `top_k` (which, with equal load,
+       is the key's remaining distinction).
     """
     if not config_keys:
         return None
@@ -1135,7 +1146,7 @@ def pick_config(args: tuple[Any, ...], config_keys: list[CaseKey]) -> CaseKey | 
             k in key for k in ("E", "EP", "K", "N", "num_tokens", "topk", "in_dtype")
         ):
             continue
-        if key["in_dtype"] != in_dtype:
+        if key["in_dtype"] != in_dtype or key["EP"] != ep_size:
             continue
         candidates.append(key)
 
@@ -1143,16 +1154,31 @@ def pick_config(args: tuple[Any, ...], config_keys: list[CaseKey]) -> CaseKey | 
         _pick_cache[cache_key] = None
         return None
 
-    def sort_key(key: CaseKey) -> tuple[int, int, int, int, int, int, int]:
+    # Routed slots per local expert for the runtime shape, the load regime the
+    # tuned configs are ranked against.
+    want_load = num_tokens * top_k * ep_size / global_num_experts
+
+    def load_distance(key: CaseKey) -> float:
+        have = key["num_tokens"] * key["topk"] * key["EP"] / key["E"]
+        return abs(math.log2(have / want_load))
+
+    def sort_key(key: CaseKey) -> tuple[Any, ...]:
         nt = key["num_tokens"]
-        covers = 0 if nt >= num_tokens else 1
+        exact = not (
+            key["E"] == global_num_experts
+            and key["K"] == K
+            and key["N"] == N
+            and key["topk"] == top_k
+            and nt == num_tokens
+        )
         return (
-            abs(key["topk"] - top_k),
-            abs(key["EP"] - ep_size),
-            abs(key["E"] - global_num_experts),
-            abs(key["K"] - K),
+            0 if not exact else 1,
+            load_distance(key),
+            abs(key["E"] // key["EP"] - num_local_experts),
             abs(key["N"] - N),
-            covers,
+            abs(key["K"] - K),
+            abs(key["topk"] - top_k),
+            0 if nt >= num_tokens else 1,
             abs(nt - num_tokens),
         )
 
