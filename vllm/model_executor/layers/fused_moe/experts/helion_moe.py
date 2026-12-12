@@ -207,6 +207,7 @@ class HelionFp8BlockExperts(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
+        from vllm.kernels.helion.ops.mega_moe_block_mm import mega_moe_block_mm
         supported, reason = mk.FusedMoEExperts.is_supported_config(
             cls,
             moe_config,
