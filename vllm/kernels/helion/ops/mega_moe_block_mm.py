@@ -17,7 +17,8 @@ the `moe_sum` combine reduces the weighted rows over top_k, so the composite
 models the complete MoE layer end to end, mirroring `TritonExperts.apply`
 (and the custom Triton baseline).
 
-`permuted`, `fuse_moe_sum` and `align_block_size` are root tunables
+`permuted`, `fuse_moe_sum`, `prefetch_weight_1`, `prefetch_weight_2` and
+`align_block_size` are root tunables
 (`run.tunable`) and configs are exchanged across shapes, so a tunable never
 disappears from the schema.
 `align_block_size` is the alignment block size -- the routed rows of one
@@ -1466,6 +1467,16 @@ def mega_moe_block_mm(
     # atomically accumulates into its token's output row (the child pre-zeroes
     # the output), replacing the mm2_out staging cache + moe_sum.
     fuse_moe_sum = run.tunable("fuse_moe_sum", BooleanFragment())
+    # Whether each site issues its first weight tile before waiting on the
+    # preceding stage. Worth tunables rather than always-on: an in-loop GDC wait
+    # makes Triton skip software pipelining for that loop (as it does for CTA
+    # barriers, triton PR #11906), so prefetching and a pipelined K loop are
+    # mutually exclusive, and the two sites have different predecessors. The
+    # gate_up site can only prefetch when the stage before it publishes nothing
+    # it reads (the composite's internal input quant); the down projection
+    # always can.
+    prefetch_weight_1 = run.tunable("prefetch_weight_1", BooleanFragment())
+    prefetch_weight_2 = run.tunable("prefetch_weight_2", BooleanFragment())
 
     # The child GEMM takes split-K as an input (one kernel serves both stages),
     # so each stage gets its own root tunable; their K ranges differ (the
@@ -1674,7 +1685,9 @@ def mega_moe_block_mm(
             hq_scale,
             swap_ab_1,
             permuted,
-            internal_quant,  # prefetch_weight: the input quant precedes this site
+            # Only safe when the preceding stage publishes nothing this site
+            # reads, i.e. the composite's own input quant.
+            prefetch_weight_1 and internal_quant,
         )
     else:
         gate_up = _resize_cache(big, (num_tokens, top_k, N)).view(routed, N)
@@ -1702,7 +1715,9 @@ def mega_moe_block_mm(
             None,  # output_scale: no fused epilogue
             swap_ab_1,
             permuted,
-            internal_quant,  # prefetch_weight: the input quant precedes this site
+            # Only safe when the preceding stage publishes nothing this site
+            # reads, i.e. the composite's own input quant.
+            prefetch_weight_1 and internal_quant,
         )
 
         # silu_and_mul + per-block fp8 quant, run as a child site so the
@@ -1766,7 +1781,7 @@ def mega_moe_block_mm(
         None,  # output_scale
         swap_ab_2,
         permuted,
-        True,  # prefetch_weight: the down projection always issues its tile first
+        prefetch_weight_2,
     )
 
     # Combine: reduce the weighted routed rows over top_k into the layer
