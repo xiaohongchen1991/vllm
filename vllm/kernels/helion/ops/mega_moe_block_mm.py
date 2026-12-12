@@ -457,6 +457,10 @@ def moe_block_mm(
         assert block_base is not None
 
     k_block_size = helion.next_power_of_2(helion.cdiv(K, split_k))
+    # [E, N, K] / [E, N // 128, K // 128] with the expert axis folded into the
+    # row axis, so a block's row is `expert * rows_per_expert + row`.
+    w_flat = w.reshape(w.shape[0] * N, K)
+    w_scale_flat = w_scale.reshape(w_scale.shape[0] * num_group_n, num_group_k)
 
     # Passing a scale output asks for the fused silu+block-quant epilogue; it is
     # taken only when a program owns a whole 128-wide quantization group and K
@@ -582,30 +586,35 @@ def moe_block_mm(
                     gk_idx = tile_k.id
                     # Weight tiles never depend on the producing stage: issue
                     # them before the down projection's in-loop wait.
+                    # Row indices through flattened [E * N, K] views: triton 3.9
+                    # rejects a 0-dim index tensor, and a 1-wide vector would
+                    # make the load 3-D (a leading extent-1 axis). Folded into
+                    # the row axis the load stays 2-D.
                     if fuse_act_quant:
-                        # Explicitly indexed over both halves; a padded lane of
-                        # the last n tile (>= adjusted_N, or past N off the up
-                        # half) is masked. `e` and `gk_idx` are scalars, so the
-                        # 1-wide index vectors keep the promotion to 2-D.
+                        # Both gate_up halves; a padded lane of the last n tile
+                        # (>= adjusted_N, or past N off the up half) is masked.
                         w_blk = hl.load(
-                            w,
-                            [e + hl.arange(1), w_cols, tile_k],
-                            extra_mask=(w_cols < N)[None, :, None],
-                        ).squeeze(0)
+                            w_flat,
+                            [e * N + w_cols, tile_k],
+                            extra_mask=(w_cols < N)[:, None],
+                        )
                         w_scale_blk = hl.load(
-                            w_scale,
+                            w_scale_flat,
                             [
-                                e + hl.arange(1),
-                                w_cols // group_n,
+                                e * num_group_n + w_cols // group_n,
                                 gk_idx + hl.arange(1),
                             ],
-                            extra_mask=(w_cols // group_n < num_group_n)[None, :, None],
-                        ).squeeze(-1)
+                            extra_mask=(w_cols // group_n < num_group_n)[:, None],
+                        ).t()
                     else:
-                        w_blk = w[e, tile_n, tile_k]
-                        w_scale_blk = w_scale[e, tile_n.index // group_n, gk_idx][
-                            None, :
-                        ]
+                        w_blk = hl.load(w_flat, [e * N + tile_n.index, tile_k])
+                        w_scale_blk = hl.load(
+                            w_scale_flat,
+                            [
+                                e * num_group_n + tile_n.index // group_n,
+                                gk_idx + hl.arange(1),
+                            ],
+                        ).t()
                     if prefetch_weight:
                         # Wait after the weight tile (and the routing reads
                         # above) but before the activation, so the prefetch
