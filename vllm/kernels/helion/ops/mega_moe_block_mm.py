@@ -318,6 +318,12 @@ def moe_block_mm(
     # does when its predecessor is the composite's internal input quant, which
     # publishes nothing this kernel reads.
     prefetch_weight: hl.constexpr = False,
+    # Without the prefetch the wait can still be delayed past the routing
+    # reads, to just before the K loop, whenever the predecessor publishes
+    # nothing this kernel reads above it: the down projection's predecessor
+    # always qualifies, the gate_up's only when the composite's input quant
+    # sits in between. `prefetch_weight` already covers that case.
+    wait_before_loop: hl.constexpr = False,
 ) -> None:
     M, K = aq.shape
     E, N = w.shape[0], w.shape[1]
@@ -448,6 +454,9 @@ def moe_block_mm(
         max_padded = sorted_token_ids.size(0)
     num_blocks = expert_ids.size(0)
     assert num_blocks <= routed
+    assert not (prefetch_weight and wait_before_loop), (
+        "the prefetch waits inside the K loop; the two placements are exclusive"
+    )
     assert num_blocks * align_block_size >= max_padded
 
     hl.specialize(max_padded)
@@ -502,9 +511,9 @@ def moe_block_mm(
         [num_blocks, adjusted_N, K],
         block_size=[1, n_block_size, k_block_size],
     ):
-        if not prefetch_weight:
-            # No prefetch: every read below (routing ids, counts, weights and
-            # activations) is produced by the preceding stage.
+        if not prefetch_weight and not wait_before_loop:
+            # No prefetch and the predecessor publishes the routing ids below:
+            # wait before the first read.
             hl.inline_triton("tl.extra.cuda.gdc_wait()", args=(), output_like=None)
         if not apply_weights or not fuse_moe_sum:
             # Early release: the next stage reads this kernel's output behind
@@ -580,6 +589,15 @@ def moe_block_mm(
                     w_cols = (
                         tile_n.index[None, :] + (hl.arange(2) * adjusted_N)[:, None]
                     ).reshape(-1)
+
+                if wait_before_loop:
+                    # Delayed as far as the placement allows: the routing reads
+                    # above are published, only the activation inside the loop
+                    # waits on the preceding stage. Outside the loop, so the K
+                    # loop keeps its software pipeline.
+                    hl.inline_triton(
+                        "tl.extra.cuda.gdc_wait()", args=(), output_like=None
+                    )
 
                 # Keep block_size = group_k for the K dimension so the
                 # block scale is constant across each inner tile.
@@ -1686,8 +1704,10 @@ def mega_moe_block_mm(
             swap_ab_1,
             permuted,
             # Only safe when the preceding stage publishes nothing this site
-            # reads, i.e. the composite's own input quant.
+            # reads, i.e. the composite's own input quant; otherwise the wait
+            # also stays above it.
             prefetch_weight_1 and internal_quant,
+            internal_quant and not prefetch_weight_1,
         )
     else:
         gate_up = _resize_cache(big, (num_tokens, top_k, N)).view(routed, N)
@@ -1716,8 +1736,10 @@ def mega_moe_block_mm(
             swap_ab_1,
             permuted,
             # Only safe when the preceding stage publishes nothing this site
-            # reads, i.e. the composite's own input quant.
+            # reads, i.e. the composite's own input quant; otherwise the wait
+            # also stays above it.
             prefetch_weight_1 and internal_quant,
+            internal_quant and not prefetch_weight_1,
         )
 
         # silu_and_mul + per-block fp8 quant, run as a child site so the
@@ -1782,6 +1804,7 @@ def mega_moe_block_mm(
         swap_ab_2,
         permuted,
         prefetch_weight_2,
+        not prefetch_weight_2,
     )
 
     # Combine: reduce the weighted routed rows over top_k into the layer
