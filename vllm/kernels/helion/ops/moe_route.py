@@ -613,10 +613,12 @@ def moe_route(
     )
 
     # The caller sizes the layout buffers worst-case (mega's _align_sizes); the
-    # kernel writes only the live blocks and their padding tails.
+    # kernel writes only the live blocks and their padding tails. A token routes
+    # to at most `min(top_k, num_local_experts)` of this rank's experts, so the
+    # caller's bound can sit below the global routed count.
     max_padded = sorted_token_ids.shape[0]
     num_blocks = expert_ids.shape[0]
-    assert max_padded >= routed
+    assert max_padded >= num_tokens * min(top_k, num_local_experts)
     assert num_blocks >= (max_padded + m_block_size - 1) // m_block_size
 
     hl.pdl_wait()
