@@ -180,52 +180,6 @@ def _moe_block_mm(
     ops.moe_sum(mm2, output)
 
 
-def _down_config_or_shared(
-    config: dict[str, int],
-    E: int,
-    intermediate: int,
-    w2: torch.Tensor,
-    num_tokens: int,
-    clamp_limit: float | None,
-    expert_map: torch.Tensor | None,
-) -> dict[str, int]:
-    """The down projection's config, as `TritonExperts.apply` picks it.
-
-    The shared, end-to-end tuned config serves both projections; a separate
-    `_down.json` entry replaces it only on Triton's sorted-A TMA path, whose gate
-    `TritonExperts.apply` evaluates. That path also restages the intermediate in
-    sorted-block rows, which this reference does not model, so the config alone
-    is a best-effort match.
-    """
-    from vllm.model_executor.layers.fused_moe import get_config
-    from vllm.model_executor.layers.fused_moe.fused_moe import get_moe_configs
-    from vllm.platforms import current_platform
-    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
-
-    if get_config():
-        return config
-    down_configs = get_moe_configs(E, intermediate, "fp8_w8a8", 128, 128, down_moe=True)
-    if not down_configs:
-        return config
-    entry = dict(down_configs[min(down_configs, key=lambda m: abs(m - num_tokens))])
-    h = w2.size(1)
-    if not (
-        entry.pop("USE_TMA", False)
-        and clamp_limit is None
-        and is_deep_gemm_e8m0_used()
-        and expert_map is None
-        and current_platform.is_cuda()
-        and current_platform.is_device_capability(90)
-        and config["BLOCK_SIZE_M"] % 16 == 0
-        and w2.is_contiguous()
-        and h >= 4096
-        and h % entry["BLOCK_SIZE_N"] == 0
-        and intermediate % 128 == 0
-    ):
-        return config
-    return {**entry, "BLOCK_SIZE_M": config["BLOCK_SIZE_M"]}
-
-
 def triton_moe_block_mm(
     output: torch.Tensor,  # [num_tokens, H] bf16 (reduced layer output)
     hidden_states: torch.Tensor,  # [num_tokens, K] fp8 (quantized by caller)
@@ -260,6 +214,7 @@ def triton_moe_block_mm(
     """
     from vllm import _custom_ops as ops
     from vllm.model_executor.layers.fused_moe.fused_moe import (
+        get_moe_configs,
         _prepare_expert_assignment,
         invoke_fused_moe_triton_kernel,
         try_get_optimal_moe_config,
@@ -302,9 +257,13 @@ def triton_moe_block_mm(
     config = try_get_optimal_moe_config(
         w1.shape, w2.shape, top_k, "fp8_w8a8", num_tokens, block_shape=block_shape
     )
-    down_config = _down_config_or_shared(
-        config, E, N // 2, w2, num_tokens, clamp_limit, expert_map
-    )
+    down_config = config
+    down_configs = get_moe_configs(E, N // 2, "fp8_w8a8", 128, 128, down_moe=True)
+    if down_configs:
+        entry = dict(down_configs[min(down_configs, key=lambda m: abs(m - num_tokens))])
+        entry.pop("USE_TMA", None)
+        if entry:
+            down_config = {**config, **entry}
     num_align_experts = E if expert_map is None else global_num_experts
     sorted_ids, expert_ids, ntpp = _prepare_expert_assignment(
         topk_ids,
