@@ -28,6 +28,8 @@ kernel fp8 activations plus their scales, which is how the B200 and 5090 configs
 were tuned.
 """
 
+import itertools
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -36,6 +38,10 @@ from vllm.config import (
     get_current_vllm_config_or_none,
 )
 from vllm.kernels.helion import get_kernel_by_name
+from vllm.kernels.helion.ops.moe_silu_and_mul_per_block_quant import (
+    W1_GATE_UP,
+    W1_UP_GATE,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -66,6 +72,13 @@ HELION_MOE_MAX_NUM_TOKENS = 1024
 # 128x128 blocks: one scale per quantization group of both weight axes.
 _BLOCK_SHAPE = [128, 128]
 
+# Fallback kernel choices, passed to the dispatch op as an int so the op's
+# schema stays tensor/schema-friendly (the callables themselves are resolved
+# inside its body).
+_FALLBACK_TRITON = 0
+_FALLBACK_FLASHINFER = 1
+_FALLBACK_TRTLLM = 2
+
 
 def _select_fallback_kind(
     ep_size: int,
@@ -74,32 +87,105 @@ def _select_fallback_kind(
 ) -> int:
     """The production kernel for batches beyond the Helion threshold.
 
-    Blackwell runs FlashInfer TRT-LLM Gen; Hopper uses FlashInfer CUTLASS when
-    experts are sharded across ranks and Triton otherwise. Each fallback takes
-    precomputed routing, matching what this experts interface is handed.
+    Blackwell runs FlashInfer TRT-LLM Gen; on Hopper the sharded (expert
+    parallel) case runs FlashInfer CUTLASS and the unsharded one Triton, which
+    is what vLLM picks for each. The layout a fallback needs is produced once at
+    load by `prepare_fp8_weights` -- never per call -- and the Hopper two are
+    driven through their production experts class. Blackwell TRT-LLM Gen still
+    runs the benchmarking baseline: its kernel reads BlockMajorK-shuffled
+    weights, which the Helion kernel cannot share.
     """
     p = current_platform
     if p.is_device_capability_family(100) and trtllm_available:
         return _FALLBACK_TRTLLM
-    # FlashInfer's block-scaled MoE is Hopper-only; Triton covers the rest
-    # (including consumer Blackwell, where the backend is used for testing).
     if p.is_device_capability(90) and ep_size > 1 and flashinfer_available:
         return _FALLBACK_FLASHINFER
     return _FALLBACK_TRITON
 
 
-# Fallback kernel choices, passed to the dispatch op as an int so the op's
-# schema stays tensor/schema-friendly (the callables themselves are resolved
-# inside its body).
-_FALLBACK_TRITON = 0
-_FALLBACK_FLASHINFER = 1
-_FALLBACK_TRTLLM = 2
+def _fallback_kind_for(moe_config: FusedMoEConfig) -> int:
+    """`_select_fallback_kind` for a layer's config.
+
+    Shared with `prepare_fp8_weights`, which runs as a static hook and only
+    sees the config: the layout it converts to must be the one `apply` assumes.
+    """
+    from vllm.utils.flashinfer import (
+        has_flashinfer_cutlass_fused_moe,
+        has_flashinfer_trtllm_fused_moe,
+    )
+
+    return _select_fallback_kind(
+        moe_config.moe_parallel_config.ep_size,
+        trtllm_available=has_flashinfer_trtllm_fused_moe(),
+        flashinfer_available=has_flashinfer_cutlass_fused_moe(),
+    )
+
+
+def _w1_style_for(fallback_kind: int) -> int:
+    """Weight layout the fallback reads.
+
+    CUTLASS pairs the halves of the fused gate_up at a fixed `+intermediate`
+    offset (gate second), and TRT-LLM Gen reads W31 too, so those two need the
+    halves swapped; Triton and the Helion kernel read vLLM's `[gate; up]`.
+    """
+    if fallback_kind in (_FALLBACK_FLASHINFER, _FALLBACK_TRTLLM):
+        return W1_UP_GATE
+    return W1_GATE_UP
+
 
 _FALLBACK_BY_KIND: dict[int, str] = {
-    _FALLBACK_TRITON: "triton_moe_block_mm",
-    _FALLBACK_FLASHINFER: "flashinfer_moe_block_mm",
-    _FALLBACK_TRTLLM: "trtllm_moe_block_mm",
+    _FALLBACK_TRITON: "TritonExperts",
+    _FALLBACK_FLASHINFER: "FlashInferExperts",
+    _FALLBACK_TRTLLM: "TrtLlmFp8ExpertsModular",
 }
+
+# Production experts objects, one per layer, for the batch sizes beyond the
+# Helion threshold. The dispatch custom op carries an int handle because its
+# schema has to stay tensor/scalar-only; the lookup runs while the graph is
+# being traced, never per replayed step.
+_FALLBACK_DELEGATES: dict[int, mk.FusedMoEExperts] = {}
+_next_delegate_id = itertools.count()
+
+
+# Experts per block exchange: 8 keeps the temporary at a few hundred MiB for the
+# widest served model while staying one pass over the weights.
+_SWAP_EXPERT_CHUNK = 8
+
+
+def _swap_gate_up_(w: torch.Tensor, rows_dim: int = -2) -> None:
+    """Swap the two halves of the fused gate_up rows, in place.
+
+    Turns vLLM's `[gate; up]` into the `[up; gate]` ("W31") order the FlashInfer
+    CUTLASS and TRT-LLM Gen kernels read -- the same permutation vLLM's own
+    `swap_w13_to_w31`, but done as a block exchange so the layer keeps one copy
+    of the weights instead of gaining a second one. Runs over expert chunks to
+    bound the temporary.
+    """
+    rows = w.shape[rows_dim]
+    half = rows // 2
+    for start in range(0, w.shape[0], _SWAP_EXPERT_CHUNK):
+        stop = min(start + _SWAP_EXPERT_CHUNK, w.shape[0])
+        lo = w[start:stop].narrow(rows_dim, 0, half)
+        hi = w[start:stop].narrow(rows_dim, half, half)
+        tmp = lo.clone()
+        lo.copy_(hi)
+        hi.copy_(tmp)
+
+
+def _make_fallback_delegate(
+    kind: int, moe_config: FusedMoEConfig, quant_config: FusedMoEQuantConfig
+) -> mk.FusedMoEExperts:
+    """The production experts object this deployment would run."""
+    if kind == _FALLBACK_FLASHINFER:
+        from vllm.model_executor.layers.fused_moe.experts import (
+            flashinfer_cutlass_moe,
+        )
+
+        return flashinfer_cutlass_moe.FlashInferExperts(moe_config, quant_config)
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+
+    return TritonExperts(moe_config, quant_config)
+
 
 _HYBRID_OP = "moe_hybrid_dispatch"
 
@@ -125,6 +211,8 @@ def _moe_hybrid_dispatch(
     clamp_limit: float | None,
     max_num_tokens: int,
     fallback_kind: int,
+    w1_style: int,
+    fallback_handle: int,
 ) -> None:
     """One opaque entry point for the small-batch Helion / large-batch fallback.
 
@@ -151,26 +239,56 @@ def _moe_hybrid_dispatch(
             workspace13,
             workspace2,
             clamp_limit,
+            w1_style,
         )
         return
-    from vllm.kernels.helion import custom_baselines
+    # The deployment's own experts object (built once in `__init__`), not a
+    # benchmarking baseline: its kernels, its layout, its tp/ep.
+    if fallback_handle < 0:
+        # Blackwell TRT-LLM Gen: no delegate, because that kernel reads
+        # BlockMajorK-shuffled weights, which the Helion kernel cannot share, so
+        # this path still runs the benchmarking baseline. Its weights are the
+        # same W31 copy `prepare_fp8_weights` produced.
+        from vllm.kernels.helion import custom_baselines
 
-    fallback = getattr(custom_baselines, _FALLBACK_BY_KIND[fallback_kind])
-    fallback(
-        output,
-        hidden_states,
-        w1,
-        w2,
-        w1_scale,
-        w2_scale,
-        a1q_scale,
-        topk_weights,
-        topk_ids,
-        expert_map,
-        global_num_experts,
-        workspace13,
-        workspace2,
-        clamp_limit,
+        custom_baselines.trtllm_moe_block_mm(
+            output,
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            a1q_scale,
+            topk_weights,
+            topk_ids,
+            expert_map,
+            global_num_experts,
+            workspace13,
+            workspace2,
+            clamp_limit,
+            w1_style,
+        )
+        return
+    # The experts interface, which the delegate shares with us: it reads its
+    # scales from its own quant config and takes the weights as arguments, so a
+    # converted layout arrives here already applied. The layer validates SILU,
+    # no `a2_scale`, no token metadata and no weight-on-input before we get here.
+    _FALLBACK_DELEGATES[fallback_handle].apply(
+        output=output,
+        hidden_states=hidden_states,
+        w1=w1,
+        w2=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SILU,
+        global_num_experts=global_num_experts,
+        expert_map=expert_map,
+        a1q_scale=a1q_scale,
+        a2_scale=None,
+        workspace13=workspace13,
+        workspace2=workspace2,
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
     )
 
 
@@ -207,7 +325,6 @@ class HelionFp8BlockExperts(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
-        from vllm.kernels.helion.ops.mega_moe_block_mm import mega_moe_block_mm
         supported, reason = mk.FusedMoEExperts.is_supported_config(
             cls,
             moe_config,
@@ -332,25 +449,58 @@ class HelionFp8BlockExperts(mk.FusedMoEExpertsModular):
             else (vllm_config.compilation_config.max_cudagraph_capture_size or 0)
         )
         self.max_num_tokens = min(capture, HELION_MOE_MAX_NUM_TOKENS)
-        from vllm.utils.flashinfer import (
-            has_flashinfer_cutlass_fused_moe,
-            has_flashinfer_trtllm_fused_moe,
-        )
-
-        self.fallback_kind = _select_fallback_kind(
-            moe_config.moe_parallel_config.ep_size,
-            trtllm_available=has_flashinfer_trtllm_fused_moe(),
-            flashinfer_available=has_flashinfer_cutlass_fused_moe(),
-        )
-        # TRT-LLM never quantizes the activations itself; the other two do (or
-        # accept fp8), so only this fallback needs fp8 handed to it.
+        self.fallback_kind = _fallback_kind_for(moe_config)
+        # Layout the fallback reads, decided once here so `apply` and the
+        # load-time conversion cannot disagree. TRT-LLM never quantizes the
+        # activations itself; the other two do (or accept fp8), so only that
+        # fallback needs fp8 handed to it.
+        self.w1_style = _w1_style_for(self.fallback_kind)
         self._fallback_takes_fp8 = self.fallback_kind == _FALLBACK_TRTLLM
+        # The deployment's own experts object (Blackwell TRT-LLM is still
+        # served by the baseline in benchmarks only, so it has no delegate).
+        self._fallback_handle = -1
+        if self.fallback_kind != _FALLBACK_TRTLLM:
+            self._fallback_handle = next(_next_delegate_id)
+            _FALLBACK_DELEGATES[self._fallback_handle] = _make_fallback_delegate(
+                self.fallback_kind, moe_config, quant_config
+            )
         logger.info_once(
             "Helion MoE: %s up to %d tokens, %s beyond",
             HELION_MOE_KERNEL,
             self.max_num_tokens,
             _FALLBACK_BY_KIND[self.fallback_kind],
         )
+
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: torch.nn.Module,
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Produce the layer's weight layout for the selected fallback, once.
+
+        Called while the model loads. The Helion kernel and the fallback share
+        one copy of the weights, so the layout has to be one both can read: the
+        CUTLASS and TRT-LLM kernels pair the gate/up halves at a fixed
+        `+intermediate` offset, and the Helion kernel is told about the swap
+        through `w1_style` (see `_w1_style_for`). Converting here, in place,
+        keeps that from becoming a second copy of the expert weights.
+        """
+        if _w1_style_for(_fallback_kind_for(layer.moe_config)) != W1_UP_GATE:
+            return w13, w2, w13_scale, w2_scale
+        _swap_gate_up_(w13)
+        # A 2-D scale ([E, 2 * intermediate]) carries its rows flattened.
+        if w13_scale.ndim == 2:
+            w13_scale = w13_scale.reshape(w13_scale.shape[0], w13.shape[-2], -1)
+            _swap_gate_up_(w13_scale)
+            w13_scale = w13_scale.reshape(w13_scale.shape[0], -1)
+        else:
+            _swap_gate_up_(w13_scale)
+        return w13, w2, w13_scale, w2_scale
 
     def apply(
         self,
@@ -434,4 +584,6 @@ class HelionFp8BlockExperts(mk.FusedMoEExpertsModular):
             self.moe_config.swiglu_limit,
             self.max_num_tokens,
             self.fallback_kind,
+            self.w1_style,
+            self._fallback_handle,
         )

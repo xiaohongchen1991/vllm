@@ -18,6 +18,11 @@ from typing import NamedTuple
 
 import torch
 
+from vllm.kernels.helion.ops.moe_silu_and_mul_per_block_quant import (
+    W1_GATE_UP,
+    W1_UP_GATE,
+)
+
 
 def _block_scaled_mm(
     out: torch.Tensor,  # [M, N]
@@ -195,6 +200,7 @@ def triton_moe_block_mm(
     workspace13: torch.Tensor,  # bf16 [routed, H] GEMM2 output cache
     workspace2: torch.Tensor,  # bf16 [routed, N] gate_up cache
     clamp_limit: float | None = None,  # swiglu_limit of the gated activation
+    w1_style: int = W1_GATE_UP,  # layout of `w1` / `w1_scale`
 ) -> None:
     """Triton full-layer baseline for the composite `mega_moe_block_mm`.
 
@@ -212,10 +218,14 @@ def triton_moe_block_mm(
     GEMM2 staging buffers are workspace-backed so the timed region allocates
     nothing. Runs on any Triton-capable GPU (e.g. SM120).
     """
+    assert w1_style == W1_GATE_UP, (
+        "the Triton baseline reads the gate_up weights in place, i.e. in vLLM's "
+        f"[gate; up] order; got w1_style={w1_style}"
+    )
     from vllm import _custom_ops as ops
     from vllm.model_executor.layers.fused_moe.fused_moe import (
-        get_moe_configs,
         _prepare_expert_assignment,
+        get_moe_configs,
         invoke_fused_moe_triton_kernel,
         try_get_optimal_moe_config,
     )
@@ -396,19 +406,13 @@ def _fi_state(
     if entry is not None and entry[1] == key and entry[0]() is w1:
         return entry[2]
 
-    def swap_gate_up(x: torch.Tensor) -> torch.Tensor:
-        # vLLM stores [gate; up]; FI's CUTLASS kernels want W31.
-        return (
-            x.reshape(-1, 2, x.shape[-2] // 2, x.shape[-1])
-            .flip(dims=[1])
-            .reshape(x.shape)
-        )
-
     local_num_experts = w1.shape[0]
     ep_size, ep_rank = _fi_ep_params(expert_map, local_num_experts, global_num_experts)
     state = _FiState(
-        w13=swap_gate_up(w1),
-        w13_scale=swap_gate_up(w1_scale).clamp(min=_FI_MIN_BLOCK_SCALE),
+        # Used as given: the caller owns the layout (no conversion, so no copy
+        # of the expert weights).
+        w13=w1,
+        w13_scale=w1_scale.clamp(min=_FI_MIN_BLOCK_SCALE),
         fc2_scale=w2_scale.clamp(min=_FI_MIN_BLOCK_SCALE),
         swiglu_limit=(
             None
@@ -490,6 +494,7 @@ def flashinfer_moe_block_mm(
     workspace13: torch.Tensor,  # unused (the FI kernel fuses the whole layer)
     workspace2: torch.Tensor,  # unused
     clamp_limit: float | None = None,  # swiglu_limit of the gated activation
+    w1_style: int = W1_GATE_UP,  # layout of `w1` / `w1_scale`
 ) -> None:
     """FlashInfer CUTLASS full-layer baseline for `mega_moe_block_mm`.
 
@@ -510,7 +515,17 @@ def flashinfer_moe_block_mm(
     stay in the global expert space and the kernel is told which contiguous
     local block this rank owns through `ep_size`/`ep_rank` -- the same
     information `expert_map` carries for the Triton path.
+
+    The weights are consumed as given, in the `[up; gate]` order the CUTLASS
+    epilogue pairs them in (`cutlass_fused_moe_kernels.cuh`: the element at
+    `+inter_size` is the gate, the one at the base offset the linear operand),
+    so nothing is converted here -- a conversion would double the per-rank
+    expert weights.
     """
+    assert w1_style == W1_UP_GATE, (
+        "the FlashInfer CUTLASS baseline reads the gate_up weights as [up; "
+        f"gate] and does not convert them; got w1_style={w1_style}"
+    )
     from vllm.platforms import current_platform
 
     if not current_platform.is_device_capability(90):
@@ -594,10 +609,14 @@ def _trtllm_state(
     global_num_experts: int,
     clamp_limit: float | None,
 ) -> _TrtllmState:
-    """Load-time and init-time state of the TRT-LLM FP8 block-scale experts."""
+    """Load-time and init-time state of the TRT-LLM FP8 block-scale experts.
+
+    `w1` / `w1_scale` arrive already in the W31 (`[up; gate]`) order the kernel
+    reads, so only the row shuffle runs here; converting them would duplicate
+    the per-rank expert weights.
+    """
     from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
         _shuffle_deepseek_fp8_moe_weights,
-        swap_w13_to_w31,
     )
 
     key = (
@@ -615,12 +634,11 @@ def _trtllm_state(
 
     local_num_experts = w1.shape[0]
     ep_size, ep_rank = _fi_ep_params(expert_map, local_num_experts, global_num_experts)
-    w13, w2_shuffled = _shuffle_deepseek_fp8_moe_weights(swap_w13_to_w31(w1), w2)
+    # `w1` already arrives in the W31 order the kernel and the row shuffle expect.
+    w13, w2_shuffled = _shuffle_deepseek_fp8_moe_weights(w1, w2)
     state = _TrtllmState(
         w13=w13,
-        # vLLM stores the gate_up block scales gate-first; the kernel reads them
-        # in the same W31 order as the weights.
-        w13_scale=swap_w13_to_w31(w1_scale),
+        w13_scale=w1_scale,
         w2=w2_shuffled,
         clamp_limit=(
             None
@@ -658,6 +676,7 @@ def trtllm_moe_block_mm(
     workspace13: torch.Tensor,  # unused (the TRT-LLM kernel fuses the layer)
     workspace2: torch.Tensor,  # unused
     clamp_limit: float | None = None,  # swiglu_limit of the gated activation
+    w1_style: int = W1_GATE_UP,  # layout of `w1` / `w1_scale`
 ) -> None:
     """TRT-LLM Gen FP8 block-scale baseline for `mega_moe_block_mm`.
 
@@ -679,11 +698,16 @@ def trtllm_moe_block_mm(
     the activation themselves. SM100 (Blackwell) only -- FlashInfer builds its
     TRT-LLM Gen MoE module for that family, and vLLM gates the backend on it --
     so on Hopper this raises instead of falling back; use
-    `flashinfer_moe_block_mm` (CUTLASS) there. The W31 swap, the BlockMajorK
-    shuffle and the clamp tensor are the load-time work
-    `process_weights_after_loading` performs for this backend, cached across
-    calls here; only the scale transpose is per-call work, as in `apply`.
+    `flashinfer_moe_block_mm` (CUTLASS) there. The weights arrive in W31 order
+    and are not converted here, so only the BlockMajorK shuffle and the clamp
+    tensor are load-time work -- what `process_weights_after_loading` performs
+    for this backend -- cached across calls; only the scale transpose is
+    per-call work, as in `apply`.
     """
+    assert w1_style == W1_UP_GATE, (
+        "the TRT-LLM baseline reads the gate_up weights as [up; gate] and does "
+        f"not convert them; got w1_style={w1_style}"
+    )
     from vllm.platforms import current_platform
 
     if (

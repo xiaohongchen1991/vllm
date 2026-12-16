@@ -105,6 +105,10 @@ from vllm.kernels.helion.ops import moe_route as _moe_route_module
 from vllm.kernels.helion.ops import moe_silu_and_mul_per_block_quant as _act_quant
 from vllm.kernels.helion.ops import moe_sum as _moe_sum_module
 from vllm.kernels.helion.ops import per_token_group_fp8_quant as _per_token_quant_module
+from vllm.kernels.helion.ops.moe_silu_and_mul_per_block_quant import (
+    W1_GATE_UP,
+    W1_UP_GATE,
+)
 from vllm.kernels.helion.register import (
     create_helion_decorated_kernel,
     register_kernel,
@@ -115,6 +119,9 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
     fused_topk,
 )
+
+# Layout of the fused gate_up tensor this kernel is tuned and measured for.
+# It is a property of the loaded weights, not a tuning axis: change it here when
 from vllm.model_executor.layers.fused_moe.utils import (
     _resize_cache,
     moe_kernel_quantize_input,
@@ -128,6 +135,14 @@ logger = init_logger(__name__)
 
 GROUP_K = 128
 GROUP_N = 128
+
+# Layout of the fused gate_up tensor this kernel is tuned and measured for.
+# It is a property of the loaded weights, not a tuning axis: change it here when
+# the loader converts them (W1_UP_GATE is what the FlashInfer CUTLASS and
+# TRT-LLM baselines read), and every generated case follows. It stays out of the
+# case key: the layouts trace the same program shape, so one tuned config serves
+# all three.
+W1_STYLE = W1_GATE_UP
 
 
 class _DefaultTrueBooleanFragment(BooleanFragment):
@@ -324,6 +339,9 @@ def moe_block_mm(
     # always qualifies, the gate_up's only when the composite's input quant
     # sits in between. `prefetch_weight` already covers that case.
     wait_before_loop: hl.constexpr = False,
+    # Weight layout of the fused gate_up tensor (see the W1_* constants). Only
+    # the fused epilogue reads both halves, so only it is layout-aware.
+    w1_style: hl.constexpr = W1_GATE_UP,
 ) -> None:
     M, K = aq.shape
     E, N = w.shape[0], w.shape[1]
@@ -584,11 +602,32 @@ def moe_block_mm(
                     torch.float32,
                 )
                 if fuse_act_quant:
-                    # The up half's columns sit `adjusted_N` past the gate
-                    # half's, so one index vector covers both.
-                    w_cols = (
-                        tile_n.index[None, :] + (hl.arange(2) * adjusted_N)[:, None]
-                    ).reshape(-1)
+                    # One row index per lane pair, gate first: the epilogue's
+                    # split is then layout-independent. `adjusted_N` is the
+                    # half width, and the scale blocks are `group_n` rows, so
+                    # every layout below permutes whole scale groups.
+                    # Literals, not the W1_* names: a name is lifted into a
+                    # kernel argument, which turns the branch into a device-side
+                    # `if` and widens every launch.
+                    if w1_style == 0:  # W1_GATE_UP
+                        w_cols = (
+                            tile_n.index[None, :] + (hl.arange(2) * adjusted_N)[:, None]
+                        )
+                    elif w1_style == 1:  # W1_UP_GATE
+                        w_cols = (
+                            tile_n.index[None, :]
+                            + ((1 - hl.arange(2)) * adjusted_N)[:, None]
+                        )
+                    else:
+                        # Group-interleaved: gate group 2g precedes up group 2g+1.
+                        block, lane_in = (
+                            tile_n.index // group_n,
+                            tile_n.index % group_n,
+                        )
+                        w_cols = (block * (2 * group_n) + lane_in)[None, :] + (
+                            hl.arange(2) * group_n
+                        )[:, None]
+                    w_cols = w_cols.reshape(-1)
 
                 if wait_before_loop:
                     # Delayed as far as the placement allows: the routing reads
@@ -902,6 +941,7 @@ def _replace_routing(
         workspace13,
         workspace2,
         clamp_limit,
+        w1_style,
     ) = args
     # The modelled rank follows the new draw: E is the map's length (or, with
     # every expert local, the shard's own width).
@@ -924,6 +964,7 @@ def _replace_routing(
         workspace13,
         workspace2,
         clamp_limit,
+        w1_style,
     )
 
 
@@ -1031,6 +1072,7 @@ def _generate_input(
         workspace13,
         workspace2,
         clamp_limit,
+        W1_STYLE,
     )
 
 
@@ -1305,6 +1347,7 @@ def baseline(
     workspace13: torch.Tensor,  # scratch, unused by this reference
     workspace2: torch.Tensor,  # scratch, unused by this reference
     clamp_limit: float | None = None,  # swiglu_limit of the gated activation
+    w1_style: int = W1_GATE_UP,  # layout of the fused gate_up tensor
 ) -> None:
     """Eager layer reference: GEMM1 reference, silu+quant op, weighted GEMM2
     reference, then moe_sum.
@@ -1317,6 +1360,7 @@ def baseline(
     N = w1.shape[1]
     H = w2.shape[1]
     routed = num_tokens * top_k
+    assert w1_style in (W1_GATE_UP, W1_UP_GATE), f"unknown w1_style={w1_style}"
 
     if a1q_scale is None:
         # Non-fp8 input: quantize with the same block quantizer the kernel uses,
@@ -1367,7 +1411,25 @@ def baseline(
             .repeat_interleave(GROUP_K, dim=1)
         )
         gate_up[offs] = (a_deq[offs // top_k] @ (w1_e * w1_s).t()).to(output.dtype)
-    hq, hq_scale = _silu_mul_block_quant(gate_up, clamp_limit)
+    if w1_style == W1_GATE_UP:
+        hq, hq_scale = _silu_mul_block_quant(gate_up, clamp_limit)
+    else:
+        # `gate_up` is in the caller's layout, so the reference applies the same
+        # 128-row group permutation the child's baseline does.
+        intermediate = N // 2
+        hq = torch.empty(
+            (routed, intermediate),
+            dtype=current_platform.fp8_dtype(),
+            device=gate_up.device,
+        )
+        hq_scale = torch.empty(
+            (routed, intermediate // GROUP_K),
+            dtype=torch.float32,
+            device=gate_up.device,
+        )
+        _act_quant.baseline(
+            hq, gate_up, hq_scale, GROUP_K, clamp_limit, w1_style=w1_style
+        )
 
     # GEMM2 reference: weighted routed rows, then reduce over top_k.
     hq_deq = hq.to(torch.float32) * hq_scale.to(torch.float32).repeat_interleave(
@@ -1452,6 +1514,10 @@ def mega_moe_block_mm(
     workspace13: torch.Tensor,
     workspace2: torch.Tensor,
     clamp_limit: float | None = None,
+    # Layout of the fused gate_up tensor (see the W1_* constants). An input
+    # rather than a tunable: it is a property of the weights the backend
+    # loaded, so it selects a traced branch but never a search dimension.
+    w1_style: int = W1_GATE_UP,
 ) -> None:
     num_tokens = hidden_states.shape[0]
     top_k = topk_ids.shape[1]
@@ -1661,6 +1727,7 @@ def mega_moe_block_mm(
             fp8_min,
             fp8_max,
             False,  # scale_ue8m0: hl.dot reads fp32 scales directly
+            w1_style,
         )
 
     # GEMM1: gate_up projection, staged in workspace2 like the Triton baseline
@@ -1708,6 +1775,7 @@ def mega_moe_block_mm(
             # also stays above it.
             prefetch_weight_1 and internal_quant,
             internal_quant and not prefetch_weight_1,
+            w1_style,
         )
     else:
         gate_up = _resize_cache(big, (num_tokens, top_k, N)).view(routed, N)
@@ -1740,6 +1808,7 @@ def mega_moe_block_mm(
             # also stays above it.
             prefetch_weight_1 and internal_quant,
             internal_quant and not prefetch_weight_1,
+            w1_style,
         )
 
         # silu_and_mul + per-block fp8 quant, run as a child site so the
@@ -1765,6 +1834,7 @@ def mega_moe_block_mm(
             topk_ids if masked else None,
             expert_map if masked else None,
             False,  # scale_ue8m0: hl.dot reads fp32 scales directly
+            w1_style,
         )
 
     # GEMM2: down projection over the per-routed-row quantized intermediate.

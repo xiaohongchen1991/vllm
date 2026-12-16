@@ -58,6 +58,16 @@ from vllm.kernels.helion.register import register_kernel
 logger = init_logger(__name__)
 
 
+# Layout of the fused gate_up tensor along its ``2 * intermediate`` axis. The
+# block scales quantize whole 128-row groups, so every layout permutes whole
+# groups and the index arithmetic below is in group units:
+#
+#   GATE_UP  [g0 .. gN-1, u0 .. uN-1]   checkpoint / vLLM order
+#   UP_GATE  [u0 .. uN-1, g0 .. gN-1]   TensorRT-LLM "W31" (FlashInfer CUTLASS)
+W1_GATE_UP = 0
+W1_UP_GATE = 1
+
+
 def generate_inputs() -> dict[CaseKey, tuple[Any, ...]]:
     # TODO(xiaohongchen1991): it is difficult for kernel author to cover all input
     # property combination. Currently, dtypes are fixed. We need optimization to
@@ -178,6 +188,7 @@ def fake_impl(
     topk_ids: torch.Tensor | None = None,  # [rows, top_k] int32
     expert_map: torch.Tensor | None = None,  # [global_num_experts] int32
     scale_ue8m0: bool = False,  # round each group scale up to a power of two
+    w1_style: int = W1_GATE_UP,  # layout of the fused gate_up tensor
 ) -> None:
     return
 
@@ -192,6 +203,7 @@ def baseline(
     topk_ids: torch.Tensor | None = None,  # [rows, top_k] int32
     expert_map: torch.Tensor | None = None,  # [global_num_experts] int32
     scale_ue8m0: bool = False,  # round each group scale up to a power of two
+    w1_style: int = W1_GATE_UP,  # layout of the fused gate_up tensor
 ) -> None:
     num_tokens, intermediate_size = out.shape
     groups_per_row = intermediate_size // group_size
@@ -206,8 +218,13 @@ def baseline(
         qtype_min, qtype_max = get_fp8_min_max()
         min_scaling_factor = 1.0 / (qtype_max * 512.0)
 
-    gate = input[:, :intermediate_size].to(torch.float32)
-    up = input[:, intermediate_size:].to(torch.float32)
+    assert w1_style in (W1_GATE_UP, W1_UP_GATE), f"unknown w1_style={w1_style}"
+    if w1_style == W1_GATE_UP:
+        gate_rows, up_rows = input[:, :intermediate_size], input[:, intermediate_size:]
+    else:
+        gate_rows, up_rows = input[:, intermediate_size:], input[:, :intermediate_size]
+    gate = gate_rows.to(torch.float32)
+    up = up_rows.to(torch.float32)
     if clamp_limit is not None:
         gate = gate.clamp(max=clamp_limit)
         up = up.clamp(min=-clamp_limit, max=clamp_limit)
@@ -268,6 +285,8 @@ def moe_silu_and_mul_per_block_quant(
     # Round each group scale up to a power of two, so a downstream projection
     # reading it as an e8m0 byte applies exactly the scale it was quantized with.
     scale_ue8m0: hl.constexpr = False,
+    # Weight layout of the fused gate_up tensor (see the W1_* constants).
+    w1_style: hl.constexpr = W1_GATE_UP,
 ) -> None:
     # This code assumes batch_dim and num_tokens are flattened
     assert input.ndim == 2
@@ -296,6 +315,7 @@ def moe_silu_and_mul_per_block_quant(
         and intermediate_size // group_size == groups_per_row
     )
 
+    assert w1_style in (W1_GATE_UP, W1_UP_GATE), f"unknown w1_style={w1_style}"
     assert group_size in [64, 128]
     hl.specialize(group_size)
 
@@ -370,17 +390,24 @@ def moe_silu_and_mul_per_block_quant(
                 # gathered layout without EP (expert_map is None: every slot is
                 # on-rank, so no per-slot masking is needed).
                 row_mask = tile_m.index >= 0
-            col_mask = (tile_gn.index + groups_per_row < 2 * groups_per_row)[
-                None, :, None
-            ]
+            # Gate/up group of this tile under the caller's weight layout.
+            # Literals, not the W1_* names: a name is lifted into a kernel
+            # argument, which turns the branch into a device-side `if`.
+            if w1_style == 0:  # W1_GATE_UP
+                gate_gn = tile_gn.index
+                up_gn = tile_gn.index + groups_per_row
+            else:  # W1_UP_GATE
+                gate_gn = tile_gn.index + groups_per_row
+                up_gn = tile_gn.index
+            col_mask = (up_gn < 2 * groups_per_row)[None, :, None]
             x_a_blk = hl.load(
                 input,
-                [tile_m, tile_gn, tile_n],
+                [tile_m, gate_gn, tile_n],
                 extra_mask=row_mask[:, None, None],
             ).to(torch.float32)
             x_b_blk = hl.load(
                 input,
-                [tile_m, tile_gn.index + groups_per_row, tile_n],
+                [tile_m, up_gn, tile_n],
                 extra_mask=col_mask & row_mask[:, None, None],
             ).to(torch.float32)
             if clamp_limit is not None:
